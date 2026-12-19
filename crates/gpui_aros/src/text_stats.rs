@@ -34,6 +34,9 @@ pub(crate) struct Counter {
 static TOTALS: Mutex<[Counter; 6]> = Mutex::new([Counter { count: 0, total: Duration::ZERO }; 6]);
 
 fn note(method: usize, d: Duration) {
+    if !crate::stats::enabled() {
+        return;
+    }
     if let Ok(mut t) = TOTALS.lock() {
         t[method].count += 1;
         t[method].total += d;

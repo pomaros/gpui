@@ -6,8 +6,13 @@
 //! raster of the damaged region takes, how long the blit into the window
 //! takes, and how large the damaged region is. One line answers "where
 //! does the time go" on a target where no profiler runs.
+//!
+//! Off unless the program starts with `GPUI_AROS_STATS` set to a non-empty
+//! value: a line every two seconds otherwise fills the log of an idle
+//! editor.
 
 use std::cell::RefCell;
+use std::sync::OnceLock;
 
 use crate::damage::DamageRect;
 use std::time::{Duration, Instant};
@@ -81,19 +86,34 @@ thread_local! {
 
 const REPORT_EVERY: Duration = Duration::from_secs(2);
 
+/// Whether the program asked for the timing lines.
+pub(crate) fn enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("GPUI_AROS_STATS").is_some_and(|v| !v.is_empty()))
+}
+
 /// GPUI's request-frame callback ran for `d` (it draws only when dirty).
 pub(crate) fn frame(d: Duration) {
+    if !enabled() {
+        return;
+    }
     STATS.with(|s| s.borrow_mut().frame.add(d));
     report();
 }
 
 /// The scene was identical to the previous one: nothing rasterized.
 pub(crate) fn skipped() {
+    if !enabled() {
+        return;
+    }
     STATS.with(|s| s.borrow_mut().skipped += 1);
 }
 
 /// One damaged region rasterized (`raster`) and blitted (`blit`).
 pub(crate) fn painted(raster: Duration, blit: Duration, damage: DamageRect) {
+    if !enabled() {
+        return;
+    }
     STATS.with(|s| {
         let mut s = s.borrow_mut();
         s.raster.add(raster);
@@ -111,11 +131,17 @@ pub(crate) fn painted(raster: Duration, blit: Duration, damage: DamageRect) {
 
 /// The size of the scene GPUI handed over (whether or not it changed).
 pub(crate) fn scene(quads: usize, mono: usize, all: usize) {
+    if !enabled() {
+        return;
+    }
     STATS.with(|s| s.borrow_mut().scene = (quads, mono, all));
 }
 
 /// One primitive of `kind` rasterized in `d`.
 pub(crate) fn kind(kind: &'static str, d: Duration) {
+    if !enabled() {
+        return;
+    }
     STATS.with(|s| {
         let mut s = s.borrow_mut();
         if let Some(entry) = s.kinds.iter_mut().find(|(k, _)| *k == kind) {
@@ -126,6 +152,9 @@ pub(crate) fn kind(kind: &'static str, d: Duration) {
 
 /// One input event dispatched to GPUI.
 pub(crate) fn event() {
+    if !enabled() {
+        return;
+    }
     STATS.with(|s| s.borrow_mut().events += 1);
 }
 
