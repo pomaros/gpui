@@ -13,6 +13,7 @@ path = "src/gpui_platform.rs"
 doctest = false
 
 [features]
+aros-native-gpu = ["gpui_aros/native-gpu"]
 default = ["multithreaded"]
 # Threads in the browser: needs a nightly toolchain and a cross-origin-isolated
 # page. Off, gpui_web builds on stable.
@@ -85,6 +86,8 @@ gpui_linux.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_wgpu = { workspace = true, optional = true }
+[target.'cfg(target_os = "aros")'.dependencies]
+gpui_aros.workspace = true
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 gpui_web.workspace = true

@@ -71,6 +71,7 @@ pub fn current_platform(headless: bool) -> Rc<dyn Platform> {
             any(target_os = "linux", target_os = "freebsd"),
             not(target_env = "ohos")
         ) => gpui_linux::current_platform(headless),
+        target_os = "aros" => Rc::new(gpui_aros::ArosPlatform::new(headless)),
         target_family = "wasm" => {
             let _ = headless;
             Rc::new(gpui_web::WebPlatform::new_with_backend(
