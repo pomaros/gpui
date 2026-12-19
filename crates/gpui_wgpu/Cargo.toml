@@ -44,7 +44,7 @@ font-kit = { workspace = true, optional = true }
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 wgpu = { workspace = true, features = ["std", "metal", "gles", "vulkan", "wgsl", "webgpu"] }
 
-[target.'cfg(not(any(target_os = "linux", target_os = "freebsd")))'.dependencies]
+[target.'cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "aros")))'.dependencies]
 wgpu = { workspace = true, default-features = true }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
@@ -62,3 +62,6 @@ naga = { version = "31.0.1", features = ["wgsl-in"] }
 [[bench]]
 name = "layout_line"
 harness = false
+
+[target.'cfg(target_os = "aros")'.dependencies]
+wgpu = { workspace = true, features = ["std", "gles", "wgsl"] }

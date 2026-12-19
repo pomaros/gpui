@@ -4,7 +4,7 @@
 
 pub extern crate accesskit;
 pub extern crate http_client;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, all(feature = "test-support", not(target_os = "aros"))))]
 pub extern crate proptest;
 /// Subsecond entry points for hot-patching callbacks outside GPUI's render boundaries.
 #[cfg(all(
