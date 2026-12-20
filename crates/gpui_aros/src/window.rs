@@ -201,7 +201,9 @@ impl ArosWindowInner {
         let taken = self.callbacks.borrow_mut().request_frame.take();
         if let Some(mut f) = taken {
             let started = Instant::now();
+            crate::timeline::mark(crate::timeline::Stage::FrameBegin, 0);
             f(RequestFrameOptions::default());
+            crate::timeline::mark(crate::timeline::Stage::FrameEnd, 0);
             crate::stats::frame(started.elapsed());
             self.callbacks.borrow_mut().request_frame = Some(f);
         }
@@ -217,7 +219,20 @@ impl ArosWindowInner {
         // SAFETY: valid handle; gpa_poll_event returns 1 while events remain.
         while unsafe { glue::gpa_poll_event(handle, &mut event) } == 1 {
             crate::stats::event();
+            let kind = event.kind as u32;
+            if crate::timeline::enabled() {
+                let now = crate::timeline::now_us();
+                if event.age_us != 0 {
+                    crate::timeline::mark_at(
+                        crate::timeline::Stage::Input,
+                        kind,
+                        now.saturating_sub(event.age_us as u64),
+                    );
+                }
+                crate::timeline::mark_at(crate::timeline::Stage::DispatchBegin, kind, now);
+            }
             self.dispatch_event(&event);
+            crate::timeline::mark(crate::timeline::Stage::DispatchEnd, kind);
             if self.state.borrow().closed {
                 return;
             }
@@ -872,7 +887,9 @@ impl PlatformWindow for ArosWindow {
             return;
         }
         let handle = state.handle;
+        crate::timeline::mark(crate::timeline::Stage::DrawBegin, 0);
         state.renderer.as_mut().unwrap().draw(handle, scene);
+        crate::timeline::mark(crate::timeline::Stage::DrawEnd, 0);
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {

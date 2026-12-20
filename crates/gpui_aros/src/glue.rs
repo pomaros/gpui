@@ -22,6 +22,9 @@ pub(crate) struct GpaEvent {
     /// unmodified key, for the keybinding name).
     pub chars: [u8; 8],
     pub base_chars: [u8; 8],
+    /// Microseconds from the input event to its translation; 0 unless
+    /// `gpa_timeline_enable` was called.
+    pub age_us: c_uint,
 }
 
 pub(crate) const GPA_EVENT_CLOSE: c_int = 1;
@@ -70,7 +73,8 @@ unsafe extern "C" {
 
     pub(crate) fn gpa_window_sigmask(handle: *mut c_void) -> c_uint;
 
-    pub(crate) fn gpa_wait_timeout_ms(mask: c_uint, ms: c_int);
+    /// The signals of `mask` that ended the wait; 0 after the timeout.
+    pub(crate) fn gpa_wait_timeout_ms(mask: c_uint, ms: c_int) -> c_uint;
     pub(crate) fn gpa_wait_dispatcher_shutdown() -> c_int;
 
     pub(crate) fn gpa_inner_size(handle: *mut c_void, out_w: *mut c_int, out_h: *mut c_int);
@@ -105,6 +109,11 @@ unsafe extern "C" {
 
     /// Lower the *calling* task's exec priority (see gpa_lower_task_pri).
     pub(crate) fn gpa_lower_task_pri(pri: c_int);
+
+    /// Time-stamp each input event with its age (see `GpaEvent::age_us`).
+    pub(crate) fn gpa_timeline_enable(on: c_int);
+    /// This task's Exec ID, as the kernel's StallTrace prints it.
+    pub(crate) fn gpa_task_id() -> c_uint;
 
     /// This task's exec Task pointer (matches the kernel task dump).
     pub(crate) fn gpa_task_ptr() -> c_ulong;

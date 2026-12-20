@@ -14,6 +14,7 @@
 #include <proto/gadtools.h>
 #include <proto/asl.h>
 #include <proto/dos.h>
+#include <proto/timer.h>
 
 #include <intuition/intuition.h>
 #include <intuition/pointerclass.h>
@@ -91,6 +92,9 @@ typedef struct GpaEvent {
      * keybinding name — shift-A must still bind as "a"). */
     char chars[8];
     char base_chars[8];
+    /* Microseconds between the input event (input.device's time stamp) and
+     * its translation here; 0 unless gpa_timeline_enable was called. */
+    unsigned age_us;
 } GpaEvent;
 
 static int gpa_init(void)
@@ -159,6 +163,42 @@ static LONG gpa_wake_sigbit = -1;
  * calling task, and only the main task ever waits on it. */
 static struct MsgPort      *gpa_timer_port;
 static struct timerequest  *gpa_timer_req;
+
+/* The GUI pipeline timeline (timeline.rs) asks for the age of each input
+ * event: the system time now minus the IntuiMessage's time, which Intuition
+ * copies from input.device's time stamp. */
+static int gpa_timeline_on;
+
+void gpa_timeline_enable(int on)
+{
+    gpa_timeline_on = on;
+}
+
+static unsigned gpa_event_age_us(const struct IntuiMessage *im)
+{
+    struct Device *TimerBase;
+    struct timeval now;
+    ULONG secs, micros;
+
+    if (!gpa_timeline_on || !gpa_timer_req || FindTask(NULL) != gpa_main_task)
+        return 0;
+    TimerBase = gpa_timer_req->tr_node.io_Device;
+    GetSysTime(&now);
+    secs = im->Seconds;
+    micros = im->Micros;
+    if (now.tv_secs < secs || (now.tv_secs == secs && now.tv_micro < micros))
+        return 0;
+    if (now.tv_secs - secs > 4000)
+        return 4000000000u;
+    return (now.tv_secs - secs) * 1000000u + now.tv_micro - micros;
+}
+
+/* This task's Exec ID, the one the kernel's StallTrace prints. */
+unsigned gpa_task_id(void)
+{
+    struct ETask *et = GetETask(FindTask(NULL));
+    return et ? (unsigned)et->et_UniqueID : 0;
+}
 
 /* Called once from the platform's main thread before the run loop starts. */
 void gpa_init_main(void)
@@ -404,6 +444,7 @@ int gpa_poll_event(void *handle, GpaEvent *out)
     struct IntuiMessage *im;
     while ((im = (struct IntuiMessage *)GetMsg(w->win->UserPort))) {
         int kind = 0;
+        unsigned age_us = gpa_event_age_us(im);
         int code = im->Code;
         int qualifier = im->Qualifier;
         int mx = im->MouseX - w->win->BorderLeft;
@@ -523,6 +564,7 @@ int gpa_poll_event(void *handle, GpaEvent *out)
             out->qualifier = qualifier;
             out->x = mx;
             out->y = my;
+            out->age_us = age_us;
             return 1;
         }
         /* Unhandled class: keep draining. */
@@ -572,24 +614,23 @@ int gpa_wait_dispatcher_shutdown(void)
     return 0;
 }
 
-void gpa_wait_timeout_ms(unsigned mask, int ms)
+/* Returns the signals of `mask` that ended the wait, 0 after a timeout. */
+unsigned gpa_wait_timeout_ms(unsigned mask, int ms)
 {
-    ULONG timer_sig;
+    ULONG timer_sig, got;
 
     /* Already signalled: consume and go (test-and-clear, as before) so a busy
      * frame never touches the timer at all. */
-    if (mask && (SetSignal(0, mask) & mask))
-        return;
+    if (mask && (got = SetSignal(0, mask) & mask))
+        return got;
 
     if (ms <= 0)
-        return;
+        return 0;
 
     if (!gpa_timer_req) {
         /* No timer (OpenDevice failed): block on the signals alone rather
          * than spin. mask==0 would hang, so only Wait() when we have one. */
-        if (mask)
-            Wait(mask);
-        return;
+        return mask ? Wait(mask) & mask : 0;
     }
 
     timer_sig = 1u << gpa_timer_port->mp_SigBit;
@@ -600,7 +641,7 @@ void gpa_wait_timeout_ms(unsigned mask, int ms)
     gpa_timer_req->tr_time.tv_micro   = (ms % 1000) * 1000;
     SendIO((struct IORequest *)gpa_timer_req);
 
-    Wait(mask | timer_sig);
+    got = Wait(mask | timer_sig) & mask;
 
     /* Cancel if it hasn't fired, then always reap so the request is reusable
      * next frame (AbortIO on a completed request is a no-op, but WaitIO must
@@ -609,6 +650,7 @@ void gpa_wait_timeout_ms(unsigned mask, int ms)
         AbortIO((struct IORequest *)gpa_timer_req);
     WaitIO((struct IORequest *)gpa_timer_req);
     SetSignal(0, timer_sig);
+    return got;
 }
 
 void gpa_inner_size(void *handle, int *out_w, int *out_h)

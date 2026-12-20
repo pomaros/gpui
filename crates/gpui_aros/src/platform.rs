@@ -182,6 +182,13 @@ impl Platform for ArosPlatform {
             log::info!("gpui_aros profile: sampler started={started}");
         }
         let mut profile_flushed = Instant::now();
+        // GPUI_AROS_TIMELINE=<file>: the GUI pipeline timeline (timeline.rs).
+        // SAFETY: FFI; reads this task's ID.
+        crate::timeline::start(unsafe { crate::glue::gpa_task_id() });
+        if crate::timeline::enabled() {
+            // SAFETY: FFI; sets a flag the main task's event polling reads.
+            unsafe { crate::glue::gpa_timeline_enable(1) };
+        }
         on_finish_launching();
 
         while !self.can_exit() {
@@ -222,8 +229,10 @@ impl Platform for ArosPlatform {
             let budget = Duration::from_millis(FRAME_INTERVAL_MS as u64);
             let remaining = budget.saturating_sub(elapsed).as_millis() as i32;
             if remaining > 0 {
+                crate::timeline::mark(crate::timeline::Stage::Park, remaining as u32);
                 // SAFETY: FFI; mask==0 degrades to a plain sleep.
-                unsafe { crate::glue::gpa_wait_timeout_ms(mask, remaining) };
+                let got = unsafe { crate::glue::gpa_wait_timeout_ms(mask, remaining) };
+                crate::timeline::mark(crate::timeline::Stage::Wake, got);
             }
         }
 
@@ -250,6 +259,7 @@ impl Platform for ArosPlatform {
         // admission, service remaining foreground completions and join every
         // dispatcher-owned worker before this native command can return.
         self.dispatcher.shutdown();
+        crate::timeline::finish();
         if let Some(path) = profile_path {
             // SAFETY: FFI; the sampler is ours and the path is a C string.
             let n = unsafe { crate::glue::gpa_profile_stop(path.as_ptr()) };

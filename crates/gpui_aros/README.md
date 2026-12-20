@@ -31,6 +31,7 @@ these files through its own platform adaptation layer.
 | `src/renderer.rs` | `CpuRenderer`: tiny-skia rasterizer, one arm per `PrimitiveBatch` |
 | `src/damage.rs` | frame fingerprints and the dirty rectangle |
 | `src/stats.rs`, `src/text_stats.rs` | frame statistics through `log` every two seconds: GPUI draw, raster and blit time, damaged pixels, time per primitive kind, scene size, text-system calls |
+| `src/timeline.rs` | GUI pipeline timeline: `GPUI_AROS_TIMELINE=<file>` records input event, park, wake, dispatch, frame build, draw, GPU acquire/submit/done and present on the kernel StallTrace clock (CNTVCT in microseconds) with the GUI task's Exec ID; a writer thread appends the marks every second; `analyze.py --gui` in the core's `developer/debug/test/kernel/stalltrace` merges them with a StallTrace capture |
 | `gpa_profile_*` in the glue | sampling profiler of the main task: `GPUI_AROS_PROFILE=<file>` samples its program counter every millisecond from its exec register frame and writes the samples at exit; `Ferail/scripts/aros-profile-symbolize.py` names them against the unstripped binary |
 | `src/atlas.rs` | `CpuAtlas`: etagere shelf packing over `Vec<u8>` textures |
 | `src/dispatcher.rs` | std-thread background pool and the main-thread queue |

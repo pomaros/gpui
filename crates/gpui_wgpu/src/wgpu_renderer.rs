@@ -250,6 +250,25 @@ enum RendererState {
     Released,
 }
 
+/// A stage of one window frame, reported to a [`FrameObserver`] with the
+/// frame's sequence number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameStage {
+    /// The surface handed out the frame's texture.
+    Acquired,
+    /// The frame's commands were submitted to the queue.
+    Submitted,
+    /// The frame was queued for presentation.
+    Presented,
+    /// The GPU finished the frame's commands, as wgpu observed it at its next
+    /// poll of the device; it may arrive on another thread.
+    GpuDone,
+}
+
+/// Receives the stages of each frame drawn by a [`WgpuRenderer`]: a platform
+/// uses it to place GPU work on its own timeline.
+pub type FrameObserver = Arc<dyn Fn(FrameStage, u64) + Send + Sync>;
+
 pub struct WgpuRenderer {
     /// Shared GPU context for device recovery coordination (unused on WASM).
     #[allow(dead_code)]
@@ -269,6 +288,8 @@ pub struct WgpuRenderer {
     observed_error_generation: u64,
     last_surface_error: Option<String>,
     needs_redraw: bool,
+    frame_observer: Option<FrameObserver>,
+    frame_sequence: u64,
 }
 
 impl WgpuRenderer {
@@ -522,6 +543,8 @@ impl WgpuRenderer {
             observed_error_generation: 0,
             last_surface_error: None,
             needs_redraw: false,
+            frame_observer: None,
+            frame_sequence: 0,
         })
     }
 }
@@ -1087,6 +1110,11 @@ impl WgpuRenderer {
         self.max_texture_size
     }
 
+    /// Reports the stages of every frame drawn from now on to `observer`.
+    pub fn set_frame_observer(&mut self, observer: Option<FrameObserver>) {
+        self.frame_observer = observer;
+    }
+
     pub fn draw(&mut self, scene: &Scene) -> bool {
         #[cfg(target_family = "wasm")]
         if self.device_lost() {
@@ -1151,6 +1179,12 @@ impl WgpuRenderer {
             }
         };
 
+        self.frame_sequence += 1;
+        let sequence = self.frame_sequence;
+        if let Some(observer) = &self.frame_observer {
+            observer(FrameStage::Acquired, sequence);
+        }
+
         // The acquired texture is the authority on frame dimensions; the surface
         // configuration is only a request.
         let size = Size {
@@ -1166,8 +1200,18 @@ impl WgpuRenderer {
             log::error!("{error:#}");
             return false;
         }
+        if let Some(observer) = &self.frame_observer {
+            observer(FrameStage::Submitted, sequence);
+            let observer = Arc::clone(observer);
+            core.resources
+                .queue
+                .on_submitted_work_done(move || observer(FrameStage::GpuDone, sequence));
+        }
 
         core.resources.queue.present(frame);
+        if let Some(observer) = &self.frame_observer {
+            observer(FrameStage::Presented, sequence);
+        }
         #[cfg(not(target_family = "wasm"))]
         if core.atlas.take_dropped_textures() {
             core.atlas.schedule_reclaim_poll();

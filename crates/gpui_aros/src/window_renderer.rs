@@ -25,7 +25,7 @@ impl WindowRenderer {
             let native = std::ptr::NonNull::new(native)
                 .ok_or_else(|| anyhow::anyhow!("Intuition window is unavailable"))?;
             let window = NativeWindowHandle(native);
-            let renderer = gpui_wgpu::WgpuRenderer::new(
+            let mut renderer = gpui_wgpu::WgpuRenderer::new(
                 Default::default(),
                 &window,
                 gpui_wgpu::WgpuSurfaceConfig {
@@ -43,6 +43,19 @@ impl WindowRenderer {
                     "native-gpu selected a software adapter: {}",
                     specs.device_name
                 );
+            }
+            if crate::timeline::enabled() {
+                use crate::timeline::{Stage, mark};
+                use gpui_wgpu::FrameStage;
+                renderer.set_frame_observer(Some(std::sync::Arc::new(|stage: FrameStage, frame: u64| {
+                    let stage = match stage {
+                        FrameStage::Acquired => Stage::Acquired,
+                        FrameStage::Submitted => Stage::Submitted,
+                        FrameStage::Presented => Stage::PresentBegin,
+                        FrameStage::GpuDone => Stage::GpuDone,
+                    };
+                    mark(stage, frame as u32);
+                })));
             }
             log::info!(
                 "AROS GPU renderer: {} ({})",
@@ -110,6 +123,7 @@ impl WindowRenderer {
                 let raster = started.elapsed();
                 let stride = cpu.width() as i32 * 4;
                 let started = std::time::Instant::now();
+                crate::timeline::mark(crate::timeline::Stage::PresentBegin, 0);
                 unsafe {
                     glue::gpa_blit(
                         handle,
@@ -121,6 +135,7 @@ impl WindowRenderer {
                         damage.y1 - damage.y0,
                     );
                 }
+                crate::timeline::mark(crate::timeline::Stage::PresentEnd, 0);
                 crate::stats::painted(raster, started.elapsed(), damage);
             }
             #[cfg(feature = "native-gpu")]
