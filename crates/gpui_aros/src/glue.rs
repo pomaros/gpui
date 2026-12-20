@@ -112,6 +112,8 @@ unsafe extern "C" {
 
     /// Time-stamp each input event with its age (see `GpaEvent::age_us`).
     pub(crate) fn gpa_timeline_enable(on: c_int);
+    /// Write one line to the debug console.
+    pub(crate) fn gpa_debug_line(text: *const c_char);
     /// This task's Exec ID, as the kernel's StallTrace prints it.
     pub(crate) fn gpa_task_id() -> c_uint;
 

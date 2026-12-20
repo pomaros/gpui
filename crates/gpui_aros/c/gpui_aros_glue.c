@@ -193,6 +193,15 @@ static unsigned gpa_event_age_us(const struct IntuiMessage *im)
     return (now.tv_secs - secs) * 1000000u + now.tv_micro - micros;
 }
 
+/* One line on the debug console (RawPutChar): a hypervisor transcript keeps
+ * it when the system freezes before any file is written. */
+void gpa_debug_line(const char *text)
+{
+    for (; text && *text; ++text)
+        RawPutChar(*text);
+    RawPutChar('\n');
+}
+
 /* This task's Exec ID, the one the kernel's StallTrace prints. */
 unsigned gpa_task_id(void)
 {
@@ -678,20 +687,22 @@ void gpa_inner_size(void *handle, int *out_w, int *out_h)
  * clicks without giving up the native menu strip.
  *
  * AROS has no SetWindowAttrs()/WA_RMBTrap, so the bit is written directly --
- * the same thing Amiga applications have always done. Forbid() keeps the
- * read-modify-write away from the input handler. */
+ * the same thing Amiga applications have always done, but atomically:
+ * Intuition's input handler sets and clears other bits of the same word
+ * (WFLG_WINDOWACTIVE, WFLG_ZOOMED, WFLG_WINDOWTICKED) with atomic
+ * operations, from the input.device task, which may run on another CPU.
+ * Forbid() stops task switches on this CPU only, so a plain read-modify-
+ * write would undo such a change made between its read and its write. */
 void gpa_set_rmb_trap(void *handle, int on)
 {
     GpaWindow *w = handle;
     if (!w || !w->win)
         return;
 
-    Forbid();
     if (on)
-        w->win->Flags |= WFLG_RMBTRAP;
+        __atomic_fetch_or(&w->win->Flags, (ULONG)WFLG_RMBTRAP, __ATOMIC_SEQ_CST);
     else
-        w->win->Flags &= ~WFLG_RMBTRAP;
-    Permit();
+        __atomic_fetch_and(&w->win->Flags, ~(ULONG)WFLG_RMBTRAP, __ATOMIC_SEQ_CST);
 }
 
 void gpa_set_title(void *handle, const char *title)

@@ -196,7 +196,18 @@ pub(crate) fn start(task: u32) {
         open(task, file)
     });
     let (true, Some(t)) = (created, timeline) else { return };
-    log::info!("gpui_aros timeline: ring={:p}", t.ring);
+    let line = format!(
+        "[GPUI] timeline ring={:p} bytes={} task={} clock={CLOCK}",
+        t.ring,
+        std::mem::size_of::<Ring>(),
+        t.ring.task
+    );
+    log::info!("gpui_aros {line}");
+    #[cfg(target_os = "aros")]
+    if let Ok(line) = std::ffi::CString::new(line) {
+        // SAFETY: FFI; a NUL-terminated string that outlives the call.
+        unsafe { crate::glue::gpa_debug_line(line.as_ptr()) };
+    }
     let spawned = std::thread::Builder::new()
         .name("gpui timeline".into())
         .spawn(move || {
