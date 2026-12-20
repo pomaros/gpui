@@ -93,7 +93,7 @@ impl ArosPlatform {
     fn drain_main_thread(&self) {
         let queue = self.dispatcher.main_queue();
         loop {
-            let runnable = queue.lock().pop_front();
+            let runnable = queue.pop();
             match runnable {
                 Some(runnable) => {
                     runnable.run();

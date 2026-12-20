@@ -9,7 +9,6 @@ use std::cmp::Ordering;
 use std::collections::{BinaryHeap, VecDeque};
 use std::ffi::c_int;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::thread::{self, ThreadId};
 
 #[path = "worker_threads.rs"]
@@ -18,7 +17,6 @@ use std::time::{Duration, Instant};
 use worker_threads::WorkerThreads;
 
 use gpui::{PlatformDispatcher, Priority, RunnableVariant};
-use parking_lot::Mutex;
 // std's Mutex/Condvar (NOT parking_lot's) for anything that BLOCKS: on this
 // target parking_lot_core falls back to its generic ThreadParker, which
 // busy-spins instead of parking -- fatal on a single-CPU cooperative guest
@@ -27,6 +25,7 @@ use parking_lot::Mutex;
 use std::sync::{Condvar as StdCondvar, Mutex as StdMutex};
 
 use crate::glue;
+use crate::main_queue::{Admission, MainQueue};
 
 /// A blocking MPMC queue.
 ///
@@ -211,11 +210,10 @@ impl Ord for TimerEntry {
 
 pub(crate) struct ArosDispatcher {
     main_thread_id: ThreadId,
-    main_queue: Arc<Mutex<VecDeque<RunnableVariant>>>,
+    main_queue: Arc<MainQueue<RunnableVariant>>,
     background_queue: Arc<BlockingQueue<RunnableVariant>>,
     timer_queue: Arc<BlockingQueue<(Instant, RunnableVariant)>>,
     workers: WorkerThreads,
-    foreground_closed: AtomicBool,
 }
 
 impl Drop for ArosDispatcher {
@@ -266,7 +264,7 @@ impl ArosDispatcher {
                 .expect("failed to spawn gpui_aros background worker")
         }
 
-        let main_queue = Arc::new(Mutex::new(VecDeque::new()));
+        let main_queue = Arc::new(MainQueue::new());
 
         // One long-lived timer thread services every `dispatch_after` from a
         // deadline-ordered heap, instead of spawning a fresh sleeper task per
@@ -295,13 +293,19 @@ impl ArosDispatcher {
             background_queue,
             timer_queue,
             workers,
-            foreground_closed: AtomicBool::new(false),
         }
     }
 
     /// Called after quit observers, while foreground callbacks can still
     /// run on the owner. Never wait for a live worker that needs that owner.
+    ///
+    /// Runs once, on the owner: the run loop calls it, and the drop of the
+    /// last dispatcher handle (possibly on another thread) then finds the
+    /// main queue closed and leaves.
     pub(crate) fn shutdown(&self) {
+        if self.main_queue.is_closed() {
+            return;
+        }
         if !self.workers.is_owner() && !self.workers.is_empty() {
             log::error!("gpui_aros: active dispatcher shutdown outside owner thread");
             std::process::abort();
@@ -313,7 +317,7 @@ impl ArosDispatcher {
         self.background_queue.close();
         self.timer_queue.close();
         loop {
-            while let Some(runnable) = { self.main_queue.lock().pop_front() } {
+            while let Some(runnable) = self.main_queue.pop() {
                 runnable.run();
             }
             let (remaining, panics) = self.workers.join_completed().unwrap_or_else(|error| {
@@ -333,20 +337,22 @@ impl ArosDispatcher {
                 std::process::abort();
             }
         }
-        let discarded = {
-            let mut queue = self.main_queue.lock();
-            self.foreground_closed.store(true, AtomicOrdering::Release);
-            std::mem::take(&mut *queue)
-        };
-        drop(discarded);
+        // Only the owner gets here (workers are never empty before the
+        // first shutdown), so the queue closes and its rest drops on the
+        // thread that spawned those local tasks.
+        drop(self.main_queue.close());
         // No foreground awaiter can run after this point. Cancellation wakes
         // now discard its continuation instead of polling a canceled Task.
         self.background_queue.release();
         self.timer_queue.release();
+        let refused = self.main_queue.refused();
+        if refused != 0 {
+            log::debug!("gpui_aros: {refused} foreground runnables arrived during shutdown");
+        }
     }
 
     /// Shared handle to the main-thread queue, drained by the run loop.
-    pub(crate) fn main_queue(&self) -> Arc<Mutex<VecDeque<RunnableVariant>>> {
+    pub(crate) fn main_queue(&self) -> Arc<MainQueue<RunnableVariant>> {
         self.main_queue.clone()
     }
 }
@@ -356,34 +362,36 @@ impl PlatformDispatcher for ArosDispatcher {
         thread::current().id() == self.main_thread_id
     }
 
+    // After shutdown, threads the dispatcher does not own (and the drop of
+    // the application on the main thread) still wake, cancel and release
+    // tasks until the program ends. That is the normal end of every run, as
+    // on GPUI's Linux backend: refused work is retained, dropped where that
+    // is safe or leaked (see BlockingQueue and main_queue), never run.
+
     fn dispatch(&self, runnable: RunnableVariant, _priority: Priority) {
         if !self.background_queue.push(runnable) {
-            log::error!("gpui_aros: background dispatch failed (workers gone)");
+            log::trace!("gpui_aros: background runnable after shutdown");
         }
     }
 
     fn dispatch_on_main_thread(&self, runnable: RunnableVariant, _priority: Priority) {
-        let mut queue = self.main_queue.lock();
-        if self.foreground_closed.load(AtomicOrdering::Acquire) {
-            drop(queue);
-            log::error!("gpui_aros: foreground dispatch after shutdown");
-            return;
+        match self.main_queue.push(runnable) {
+            // Nudge the run loop out of its park so the work starts within
+            // the poll granularity (~2 ms) instead of the frame budget. Safe
+            // from any thread (AROS threads are exec tasks); no-op pre-init.
+            Admission::Queued => unsafe { glue::gpa_wake_main() },
+            Admission::Dropped | Admission::Leaked => {
+                log::trace!("gpui_aros: foreground runnable after shutdown");
+            }
         }
-        queue.push_back(runnable);
-        drop(queue);
-        // Nudge the run loop out of its park so the work starts within the
-        // poll granularity (~2 ms) instead of the frame budget. Safe from
-        // any thread (hosted-AROS threads are exec tasks); no-op pre-init.
-        unsafe { glue::gpa_wake_main() };
     }
 
     fn dispatch_after(&self, duration: Duration, runnable: RunnableVariant) {
         let deadline = Instant::now() + duration;
-        // Hand the deadline to the shared timer thread. Failure only happens if
-        // that thread is gone (shutdown) — drop the runnable rather than panic,
-        // matching `dispatch`.
+        // Hand the deadline to the shared timer thread. Refused only after
+        // shutdown; never fired early.
         if !self.timer_queue.push((deadline, runnable)) {
-            log::error!("gpui_aros: timer dispatch failed (timer thread gone)");
+            log::trace!("gpui_aros: timer runnable after shutdown");
         }
     }
 
@@ -400,7 +408,7 @@ impl PlatformDispatcher for ArosDispatcher {
 /// dropped (dispatcher teardown).
 fn timer_loop(
     queue: Arc<BlockingQueue<(Instant, RunnableVariant)>>,
-    main_queue: Arc<Mutex<VecDeque<RunnableVariant>>>,
+    main_queue: Arc<MainQueue<RunnableVariant>>,
 ) {
     let mut heap: BinaryHeap<TimerEntry> = BinaryHeap::new();
     let mut seq: u64 = 0;
@@ -413,8 +421,8 @@ fn timer_loop(
         let mut woke = false;
         while heap.peek().is_some_and(|e| e.deadline <= now) {
             let entry = heap.pop().expect("peeked");
-            main_queue.lock().push_back(entry.runnable);
-            woke = true;
+            // The main queue closes only after this thread is joined.
+            woke |= main_queue.push(entry.runnable) == Admission::Queued;
         }
         if woke {
             // SAFETY: see dispatch_on_main_thread; safe from any thread.

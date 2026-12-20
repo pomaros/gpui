@@ -39,6 +39,9 @@ smallvec.workspace = true
 uuid.workspace = true
 raw-window-handle = "0.6"
 
+[dev-dependencies]
+futures.workspace = true
+
 [build-dependencies]
 cc = "1"
 

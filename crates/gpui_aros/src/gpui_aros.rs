@@ -24,6 +24,8 @@ pub mod input;
 mod path_fill;
 mod renderer;
 #[cfg(any(target_os = "aros", test))]
+mod main_queue;
+#[cfg(any(target_os = "aros", test))]
 mod requesters;
 
 #[cfg(test)]
