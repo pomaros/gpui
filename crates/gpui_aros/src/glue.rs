@@ -108,6 +108,11 @@ unsafe extern "C" {
     /// run loop's park mask.
     pub(crate) fn gpa_wake_sigmask() -> c_uint;
 
+    /// Let this process and its threads run on the CPUs of `spec` ("any", or
+    /// a list such as "4-7"); later threads inherit. The number of tasks
+    /// changed, -1 without affinity support or for an invalid `spec`.
+    pub(crate) fn gpa_set_process_cpus(spec: *const c_char) -> c_int;
+
     /// Nudge the run loop out of its park. Any thread; no-op before init.
     pub(crate) fn gpa_wake_main();
 

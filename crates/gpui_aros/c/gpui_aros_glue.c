@@ -1484,3 +1484,110 @@ unsigned long gpa_profile_stop(const char *path)
     gpa_prof_buf = NULL;
     return n;
 }
+
+/* ---- The CPUs this process runs on ------------------------------------
+ *
+ * A native AROS system keeps every task it starts on the boot CPU until the
+ * program declares that it may run anywhere: Forbid() only holds off the
+ * tasks of its own CPU, so code that counts on it to keep other tasks out
+ * must run on one. GPUI programs keep their own state under locks and reach
+ * the system through libraries that take their own; they run on every CPU.
+ *
+ * The bases go under names of this module's own: the C runtime the binary
+ * links may define the usual ones. */
+#define TaskResBase gpa_TaskResBase
+#define KernelBase gpa_KernelBase
+#include <resources/task.h>
+#include <proto/task.h>
+#include <proto/kernel.h>
+#include <stdlib.h>
+static APTR gpa_TaskResBase;
+static APTR gpa_KernelBase;
+
+static int gpa_parse_cpus(const char *s, ULONG *bits, int *any)
+{
+    *bits = 0;
+    *any = 0;
+    if (!strcmp(s, "any") || !strcmp(s, "all")) {
+        *any = 1;
+        return 1;
+    }
+    while (*s) {
+        char *e;
+        long a = strtol(s, &e, 10), b;
+        if (e == s || a < 0 || a > 31)
+            return 0;
+        b = a;
+        if (*e == '-') {
+            s = e + 1;
+            b = strtol(s, &e, 10);
+            if (e == s || b < a || b > 31)
+                return 0;
+        }
+        for (; a <= b; a++)
+            *bits |= 1U << a;
+        s = e;
+        if (*s == ',')
+            s++;
+        else if (*s)
+            return 0;
+    }
+    return *bits != 0;
+}
+
+/* Is `t` the calling process or one of its threads? Walked under the task
+ * list lock, so no task on the way can go. */
+static int gpa_in_process(struct Task *t, struct Task *self)
+{
+    int depth;
+    for (depth = 0; t && depth < 64; depth++) {
+        struct ETask *et;
+        if (t == self)
+            return 1;
+        et = (t->tc_Flags & TF_ETASK) ? t->tc_UnionETask.tc_ETask : NULL;
+        t = et ? (struct Task *)et->et_Parent : NULL;
+    }
+    return 0;
+}
+
+/* Let the calling process and the threads it has started so far run on the
+ * CPUs of `spec` ("any", or a list such as "4-7" or "0,4-7"); threads started
+ * later inherit the mask. The number of tasks changed, -1 if the system has
+ * no affinity (single-CPU build, no task.resource) or `spec` is invalid. */
+int gpa_set_process_cpus(const char *spec)
+{
+    struct Task *self = FindTask(NULL), *t;
+    struct TaskList *tl;
+    ULONG bits;
+    int any, changed = 0, c;
+    APTR mask;
+
+    if (!spec || !gpa_parse_cpus(spec, &bits, &any))
+        return -1;
+    if (!gpa_TaskResBase)
+        gpa_TaskResBase = OpenResource("task.resource");
+    if (!gpa_KernelBase)
+        gpa_KernelBase = OpenResource("kernel.resource");
+    if (!gpa_TaskResBase || !gpa_KernelBase)
+        return -1;
+    if (any)
+        mask = (APTR)TASKAFFINITY_ANY;
+    else {
+        if (!(mask = KrnAllocCPUMask()))
+            return -1;
+        KrnClearCPUMask(mask);
+        for (c = 0; c < 32; c++)
+            if (bits & (1U << c))
+                KrnGetCPUMask(c, mask);
+    }
+    tl = LockTaskList(LTF_ALL);
+    if (tl) {
+        while ((t = NextTaskEntry(tl, LTF_ALL)) != NULL)
+            if (gpa_in_process(t, self) && SetTaskAffinity(t, mask))
+                changed++;
+        UnLockTaskList(tl, LTF_ALL);
+    }
+    if (!any)
+        KrnFreeCPUMask(mask);
+    return tl ? changed : -1;
+}

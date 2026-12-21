@@ -77,6 +77,7 @@ impl ArosPlatform {
         // any dispatcher thread exists that could try to Signal() it.
         // SAFETY: FFI; platform creation happens on the main thread.
         unsafe { crate::glue::gpa_init_main() };
+        set_process_cpus(std::env::var("GPUI_AROS_CPUS").ok().as_deref());
         let dispatcher = Arc::new(ArosDispatcher::new());
         let background_executor = BackgroundExecutor::new(dispatcher.clone());
         let foreground_executor = ForegroundExecutor::new(dispatcher.clone());
@@ -685,5 +686,27 @@ fn asl_request(req: AslRequest) -> Result<Option<Vec<PathBuf>>> {
             .collect();
         crate::glue::gpa_free(buf);
         Ok((!paths.is_empty()).then_some(paths))
+    }
+}
+
+/// The CPUs a GPUI process runs on. Native AROS starts every task on the
+/// boot CPU only: a program has to say that it may run on the others. GPUI
+/// programs may, so the default is every CPU; `GPUI_AROS_CPUS` names a list
+/// instead ("4-7" for the M1's performance cores), or `boot` to stay put.
+fn set_process_cpus(spec: Option<&str>) {
+    let spec = spec.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("any");
+    if spec == "boot" {
+        return;
+    }
+    let Ok(c_spec) = std::ffi::CString::new(spec) else {
+        log::warn!("gpui_aros: GPUI_AROS_CPUS {spec:?} ignored");
+        return;
+    };
+    // SAFETY: FFI; the string outlives the call.
+    let changed = unsafe { crate::glue::gpa_set_process_cpus(c_spec.as_ptr()) };
+    if changed < 0 {
+        log::warn!("gpui_aros: CPUs {spec:?} not applied");
+    } else {
+        log::info!("gpui_aros: CPUs {spec}, {changed} tasks");
     }
 }
