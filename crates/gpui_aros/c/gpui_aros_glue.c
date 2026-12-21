@@ -1503,6 +1503,19 @@ unsigned long gpa_profile_stop(const char *path)
 #include <stdlib.h>
 static APTR gpa_TaskResBase;
 static APTR gpa_KernelBase;
+#ifndef KrnGetCPUAttr
+/* kernel.resource LVO 71, missing from older SDK headers. */
+#define KrnGetCPUAttr(id, cpu) \
+    AROS_LC2(intptr_t, KrnGetCPUAttr, \
+        AROS_LCA(uint32_t, (id), D0), \
+        AROS_LCA(uint32_t, (cpu), D1), \
+        APTR, gpa_KernelBase, 71, Kernel)
+#endif
+#ifndef KATTR_CPUCapacity
+/* Newer than the SDK the Rust SDK was made from; a kernel without it
+ * answers -1 and "performance" then changes nothing. */
+#define KATTR_CPUCapacity (KATTR_Private + 5)
+#endif
 #ifndef SetTaskChildAffinity
 /* task.resource 4 (LVO 28): newer than the SDK the Rust SDK was made from.
  * gpa_set_process_cpus() checks the resource version before calling it. */
@@ -1513,6 +1526,29 @@ static APTR gpa_KernelBase;
         APTR, gpa_TaskResBase, 28, Task)
 #endif
 
+/* The most capable CPUs, as the kernel rates them (KATTR_CPUCapacity): on
+ * the M1 the four Firestorm cores, on a machine of equal cores all of them.
+ * 0 when the kernel does not rate its CPUs. */
+static int gpa_performance_cpus(ULONG *bits)
+{
+    unsigned n = KrnGetCPUCount(), c;
+    intptr_t capacity, top = 0;
+
+    *bits = 0;
+    for (c = 0; c < n && c < 32; c++) {
+        capacity = KrnGetCPUAttr(KATTR_CPUCapacity, c);
+        if (capacity <= 0)
+            return 0;
+        if (capacity > top) {
+            top = capacity;
+            *bits = 0;
+        }
+        if (capacity == top)
+            *bits |= 1U << c;
+    }
+    return *bits != 0;
+}
+
 static int gpa_parse_cpus(const char *s, ULONG *bits, int *any)
 {
     *bits = 0;
@@ -1521,6 +1557,8 @@ static int gpa_parse_cpus(const char *s, ULONG *bits, int *any)
         *any = 1;
         return 1;
     }
+    if (!strcmp(s, "performance"))
+        return gpa_performance_cpus(bits);
     while (*s) {
         char *e;
         long a = strtol(s, &e, 10), b;
@@ -1559,8 +1597,8 @@ static int gpa_in_process(struct Task *t, struct Task *self)
     return 0;
 }
 
-/* Send the threads of the calling process to the CPUs of `spec` ("any", or
- * a list such as "4-7" or "0,4-7"): those started so far, and through the
+/* Send the threads of the calling process to the CPUs of `spec` ("any",
+ * "performance", or a list such as "4-7" or "0,4-7"): those started so far, and through the
  * main task's child mask (task.resource 4) every thread started later. The
  * main task itself stays where it is: it opens windows, draws and runs GL,
  * and that start-up path froze the M1 off the boot CPU. The number of
@@ -1574,14 +1612,15 @@ int gpa_set_process_cpus(const char *spec)
     int any, changed = 0, c;
     APTR mask;
 
-    if (!spec || !gpa_parse_cpus(spec, &bits, &any))
+    if (!spec)
         return -1;
     if (!gpa_TaskResBase)
         gpa_TaskResBase = OpenResource("task.resource");
     if (!gpa_KernelBase)
         gpa_KernelBase = OpenResource("kernel.resource");
     if (!gpa_TaskResBase || !gpa_KernelBase ||
-        ((struct Library *)gpa_TaskResBase)->lib_Version < 4)
+        ((struct Library *)gpa_TaskResBase)->lib_Version < 4 ||
+        !gpa_parse_cpus(spec, &bits, &any))
         return -1;
     if (any)
         mask = (APTR)TASKAFFINITY_ANY;

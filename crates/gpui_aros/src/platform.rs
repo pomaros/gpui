@@ -691,13 +691,15 @@ fn asl_request(req: AslRequest) -> Result<Option<Vec<PathBuf>>> {
 
 /// The CPUs the threads of a GPUI process run on. Native AROS starts every
 /// task on the boot CPU only: a program has to say that it may run on the
-/// others. `GPUI_AROS_CPUS` names them ("any", or a list such as "4-7" for
-/// the M1's performance cores); the threads started so far move there and
-/// every later one starts there. The main task, which opens the windows,
-/// draws and runs GL, stays on the boot CPU: started elsewhere, that path
-/// froze the M1. The default stays `boot` for every thread.
+/// others. `GPUI_AROS_CPUS` names them: `performance` (the default: the
+/// CPUs the kernel rates most capable, the M1's four Firestorm cores),
+/// `any`, `boot`, or a list such as "4-7"; the threads started so far move
+/// there and every later one starts there. The main task, which opens the
+/// windows, draws and runs GL, stays on the boot CPU: started elsewhere,
+/// that path froze the M1.
 fn set_process_cpus(spec: Option<&str>) {
-    let spec = spec.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("boot");
+    let explicit = spec.map(str::trim).filter(|s| !s.is_empty());
+    let spec = explicit.unwrap_or("performance");
     if spec == "boot" {
         return;
     }
@@ -707,7 +709,11 @@ fn set_process_cpus(spec: Option<&str>) {
     };
     // SAFETY: FFI; the string outlives the call.
     let changed = unsafe { crate::glue::gpa_set_process_cpus(c_spec.as_ptr()) };
-    if changed < 0 {
+    if changed < 0 && explicit.is_none() {
+        // An older kernel that does not rate its CPUs: the threads stay on
+        // the boot CPU, as before.
+        log::info!("gpui_aros: CPUs not rated by the kernel, threads stay on the boot CPU");
+    } else if changed < 0 {
         log::warn!("gpui_aros: CPUs {spec:?} not applied");
     } else {
         log::info!("gpui_aros: CPUs {spec}, {changed} tasks");
