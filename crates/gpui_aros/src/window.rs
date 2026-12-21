@@ -8,9 +8,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyWindowHandle, Bounds, Capslock, DevicePixels, DispatchEventResult, GpuSpecs, KeyDownEvent,
+    AnyWindowHandle, Bounds, Capslock, DevicePixels, DispatchEventResult, FrameRequestSource,
+    GpuSpecs, KeyDownEvent,
     KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
+    MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal,
+    PlatformInput,
     PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions,
     Scene, ScrollDelta, ScrollEvent, ScrollSource, Size, TouchPhase, WindowAppearance,
     WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowParams, WindowVisibility, px,
@@ -20,6 +22,7 @@ use raw_window_handle::{
     HasWindowHandle, WindowHandle,
 };
 
+use crate::frame_clock::{FrameDemand, FrameScheduler};
 use crate::glue::{self, GpaEvent, GpaMenuSpec};
 use crate::input::{self, key_name, latin1_to_string, modifiers_from_qualifier};
 use crate::menus::MenuState;
@@ -82,6 +85,13 @@ pub(crate) struct ArosWindowInner {
     /// true, and a closing window never stays the active one.
     handle: AnyWindowHandle,
     active_window: Rc<Cell<Option<AnyWindowHandle>>>,
+    /// The platform's refresh clock and this window's demand on it: frames
+    /// are drawn on its ticks only (frame_clock.rs).
+    frames: Rc<FrameScheduler>,
+    demand: Rc<FrameDemand>,
+    /// A key press reached GPUI since the run loop last looked: it may be
+    /// drawn before the next tick (`draw_after_key`).
+    key_pressed: Cell<bool>,
 }
 
 impl Drop for ArosWindowInner {
@@ -110,6 +120,7 @@ impl ArosWindow {
         display: Rc<dyn PlatformDisplay>,
         menu_state: Rc<RefCell<MenuState>>,
         active_window: Rc<Cell<Option<AnyWindowHandle>>>,
+        frames: Rc<FrameScheduler>,
     ) -> anyhow::Result<Self> {
         let bounds = params.bounds;
         let width = f32::from(bounds.size.width).max(1.0) as i32;
@@ -168,6 +179,9 @@ impl ArosWindow {
             menu_state,
             handle,
             active_window,
+            frames,
+            demand: Rc::new(FrameDemand::default()),
+            key_pressed: Cell::new(false),
         });
 
         // Menus set before this window existed apply to it too (the strip
@@ -193,16 +207,58 @@ impl ArosWindowInner {
         unsafe { glue::gpa_window_sigmask(handle) }
     }
 
-    /// Fire the stored request-frame callback (GPUI draws the scene within it).
-    pub(crate) fn request_frame(&self) {
+    /// A refresh tick: if this window has frame demand, run GPUI's
+    /// request-frame callback (which draws and presents when GPUI has
+    /// something to show). Returns whether the window keeps ticking.
+    pub(crate) fn tick(&self) -> bool {
+        if self.state.borrow().closed || !self.demand.is_ticking() {
+            return false;
+        }
+        self.demand.begin_frame();
+        let require_presentation = self.demand.take_presentation_required();
+        self.run_frame(RequestFrameOptions {
+            require_presentation,
+            signal_at: PlatformFrameSignal::capture(Instant::now),
+            signal_source: FrameRequestSource::NativeCallback,
+            ..Default::default()
+        });
+        self.demand.end_frame()
+    }
+
+    /// Whether the window asked for a frame that a tick has not served yet:
+    /// GPUI can wake it from another window's frame.
+    pub(crate) fn is_ticking(&self) -> bool {
+        self.demand.is_ticking()
+    }
+
+    /// Draw now instead of at the next tick after a key press, as GPUI's
+    /// macOS backend does, if the window has not presented since the last
+    /// tick: typing never waits for the refresh, and the window still
+    /// presents at most once between two ticks besides the ticks' own.
+    /// Pointer motion never draws early; its frames come with the ticks.
+    pub(crate) fn draw_after_key(&self) {
+        if !self.key_pressed.replace(false) || !self.demand.can_draw_early() {
+            return;
+        }
         if self.state.borrow().closed {
             return;
         }
+        self.demand.clear_wake();
+        self.run_frame(RequestFrameOptions {
+            signal_at: PlatformFrameSignal::capture(Instant::now),
+            signal_source: FrameRequestSource::LocalSchedule,
+            ..Default::default()
+        });
+    }
+
+    /// Fire the stored request-frame callback (GPUI draws the scene within it).
+    fn run_frame(&self, options: RequestFrameOptions) {
         let taken = self.callbacks.borrow_mut().request_frame.take();
         if let Some(mut f) = taken {
+            let early = options.signal_source == FrameRequestSource::LocalSchedule;
             let started = Instant::now();
-            crate::timeline::mark(crate::timeline::Stage::FrameBegin, 0);
-            f(RequestFrameOptions::default());
+            crate::timeline::mark(crate::timeline::Stage::FrameBegin, early as u32);
+            f(options);
             crate::timeline::mark(crate::timeline::Stage::FrameEnd, 0);
             crate::stats::frame(started.elapsed());
             self.callbacks.borrow_mut().request_frame = Some(f);
@@ -250,14 +306,13 @@ impl ArosWindowInner {
                     callback();
                     self.callbacks.borrow_mut().moved = Some(callback);
                 }
-                self.request_frame();
             }
             glue::GPA_EVENT_ACTIVATE => self.handle_activate(event.code != 0),
             glue::GPA_EVENT_REFRESH => {
-                // Externally damaged (exposed) — the diff won't see it, so
-                // force a full repaint + re-blit.
+                // Externally damaged (exposed): the diff won't see it, so
+                // the next tick presents the scene again in full.
                 self.state.borrow_mut().renderer.as_mut().unwrap().invalidate();
-                self.request_frame()
+                self.frames.require_presentation(&self.demand, Instant::now());
             }
             glue::GPA_EVENT_MOUSEMOVE => {
                 let position = self.set_mouse_position(event.x, event.y);
@@ -536,6 +591,7 @@ impl ArosWindowInner {
         if is_up {
             self.fire_input(PlatformInput::KeyUp(KeyUpEvent { keystroke }));
         } else {
+            self.key_pressed.set(true);
             self.fire_input(PlatformInput::KeyDown(KeyDownEvent {
                 keystroke,
                 is_held: qualifier & input::IEQUALIFIER_REPEAT != 0,
@@ -659,6 +715,7 @@ impl ArosWindowInner {
             return;
         }
         self.state.borrow_mut().closed = true;
+        self.demand.close();
         if self.active_window.get() == Some(self.handle) {
             self.active_window.set(None);
         }
@@ -827,6 +884,23 @@ impl PlatformWindow for ArosWindow {
         self.inner.callbacks.borrow_mut().request_frame = Some(callback);
     }
 
+    /// GPUI's invalidations wake the frame clock through this: the window
+    /// gets frames on the next refresh ticks until it stops asking.
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        let frames = Rc::downgrade(&self.inner.frames);
+        let demand = Rc::downgrade(&self.inner.demand);
+        Some(Rc::new(move || {
+            if let (Some(frames), Some(demand)) = (frames.upgrade(), demand.upgrade()) {
+                frames.wake(&demand, Instant::now());
+            }
+        }))
+    }
+
+    /// GPUI calls this without the waker when a window only needs a present.
+    fn schedule_frame(&self) {
+        self.inner.frames.wake(&self.inner.demand, Instant::now());
+    }
+
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {
         self.inner.callbacks.borrow_mut().input = Some(callback);
     }
@@ -890,6 +964,8 @@ impl PlatformWindow for ArosWindow {
         crate::timeline::mark(crate::timeline::Stage::DrawBegin, 0);
         state.renderer.as_mut().unwrap().draw(handle, scene);
         crate::timeline::mark(crate::timeline::Stage::DrawEnd, 0);
+        drop(state);
+        self.inner.frames.did_present(&self.inner.demand, Instant::now());
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {

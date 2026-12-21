@@ -73,8 +73,12 @@ unsafe extern "C" {
 
     pub(crate) fn gpa_window_sigmask(handle: *mut c_void) -> c_uint;
 
-    /// The signals of `mask` that ended the wait; 0 after the timeout.
-    pub(crate) fn gpa_wait_timeout_ms(mask: c_uint, ms: c_int) -> c_uint;
+    /// Park until a signal of `mask` or `us` microseconds; `us < 0` waits
+    /// for the signals alone. The signals of `mask` that ended the wait; 0
+    /// after the timeout. Main task only.
+    pub(crate) fn gpa_wait_timeout_us(mask: c_uint, us: std::os::raw::c_longlong) -> c_uint;
+    /// Exec's VBlank frequency (the INTB_VERTB heartbeat), 0 if unknown.
+    pub(crate) fn gpa_refresh_hz() -> c_uint;
     pub(crate) fn gpa_wait_dispatcher_shutdown() -> c_int;
 
     pub(crate) fn gpa_inner_size(handle: *mut c_void, out_w: *mut c_int, out_h: *mut c_int);

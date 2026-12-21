@@ -32,7 +32,8 @@ const FORMAT: u32 = 1;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub(crate) enum Stage {
-    /// The run loop parks; arg = the timeout in ms.
+    /// The run loop parks; arg = the time to the next refresh tick in ms,
+    /// rounded up, or `u32::MAX` when the frame clock is paused.
     Park = 1,
     /// The run loop woke; arg = the signals it received (0 = timeout).
     Wake = 2,
@@ -40,7 +41,8 @@ pub(crate) enum Stage {
     Input = 3,
     DispatchBegin = 4,
     DispatchEnd = 5,
-    /// GPUI's request-frame callback: layout, prepaint and paint.
+    /// GPUI's request-frame callback: layout, prepaint and paint; arg = 0
+    /// on a refresh tick, 1 for a key press drawn before the tick.
     FrameBegin = 6,
     FrameEnd = 7,
     /// The platform's draw of the scene, renderer included.
@@ -56,6 +58,9 @@ pub(crate) enum Stage {
     PresentBegin = 13,
     /// CPU path: the blit ended.
     PresentEnd = 14,
+    /// A refresh tick of the frame clock; arg = the refreshes skipped
+    /// before it because the previous frames ran late.
+    Tick = 15,
 }
 
 impl Stage {
@@ -75,11 +80,12 @@ impl Stage {
             Stage::GpuDone => "gpu_done",
             Stage::PresentBegin => "present_begin",
             Stage::PresentEnd => "present_end",
+            Stage::Tick => "tick",
         }
     }
 
     fn from_u32(v: u32) -> Option<Stage> {
-        const ALL: [Stage; 14] = [
+        const ALL: [Stage; 15] = [
             Stage::Park,
             Stage::Wake,
             Stage::Input,
@@ -94,6 +100,7 @@ impl Stage {
             Stage::GpuDone,
             Stage::PresentBegin,
             Stage::PresentEnd,
+            Stage::Tick,
         ];
         ALL.into_iter().find(|s| *s as u32 == v)
     }

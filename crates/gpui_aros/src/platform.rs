@@ -20,13 +20,20 @@ use gpui::{
 
 use crate::dispatcher::ArosDispatcher;
 use crate::display::ArosDisplay;
+use crate::frame_clock::{FrameScheduler, refresh_period};
 use crate::menus::{MenuState, to_latin1};
 use crate::text;
 use crate::requesters::{RequestThreads, path_cstring, path_from_bytes};
 use crate::window::{ArosWindow, ArosWindowInner};
 
-// ~30fps: the run loop parks at most this long between frames.
-const FRAME_INTERVAL_MS: i32 = 33;
+/// While quitting with requesters still open, look again this often: a
+/// finished requester thread does not signal the run loop.
+const QUIT_POLL: Duration = Duration::from_millis(10);
+/// Without a wake signal (AllocSignal failed) the loop has nothing to wait
+/// on but its timer.
+const NO_SIGNAL_POLL: Duration = Duration::from_millis(100);
+/// GPUI_AROS_PROFILE writes the samples so far this often.
+const PROFILE_FLUSH: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 struct PlatformCallbacks {
@@ -48,6 +55,11 @@ pub struct ArosPlatform {
     text_system: Arc<dyn PlatformTextSystem>,
     display: Rc<dyn PlatformDisplay>,
     windows: RefCell<Vec<Weak<ArosWindowInner>>>,
+    /// The display's refresh clock, shared with every window (frame_clock.rs).
+    frames: Rc<FrameScheduler>,
+    /// Refreshes the last tick's frames overran, for the next tick's
+    /// timeline mark.
+    skipped: Cell<u32>,
     /// Shared with every window: Intuition activation events keep it true.
     active_window: Rc<Cell<Option<AnyWindowHandle>>>,
     callbacks: RefCell<PlatformCallbacks>,
@@ -69,7 +81,16 @@ impl ArosPlatform {
         let background_executor = BackgroundExecutor::new(dispatcher.clone());
         let foreground_executor = ForegroundExecutor::new(dispatcher.clone());
         let text_system = text::new_text_system();
-        let display: Rc<dyn PlatformDisplay> = Rc::new(ArosDisplay::new());
+        // SAFETY: FFI; reads exec's VBlank frequency.
+        let system_hz = unsafe { crate::glue::gpa_refresh_hz() };
+        let override_hz = std::env::var("GPUI_AROS_REFRESH_HZ").ok();
+        let period = refresh_period(system_hz, override_hz.as_deref());
+        log::info!(
+            "gpui_aros: frame clock {:.2} Hz (system {system_hz} Hz)",
+            1.0 / period.as_secs_f64()
+        );
+        let frames = Rc::new(FrameScheduler::new(period));
+        let display: Rc<dyn PlatformDisplay> = Rc::new(ArosDisplay::new(period));
 
         Self {
             background_executor,
@@ -78,6 +99,8 @@ impl ArosPlatform {
             text_system,
             display,
             windows: RefCell::new(Vec::new()),
+            frames,
+            skipped: Cell::new(0),
             active_window: Rc::new(Cell::new(None)),
             callbacks: RefCell::new(PlatformCallbacks::default()),
             menu_state: Rc::new(RefCell::new(MenuState::default())),
@@ -108,6 +131,20 @@ impl ArosPlatform {
         let mut windows = self.windows.borrow_mut();
         windows.retain(|w| w.strong_count() > 0);
         windows.iter().filter_map(Weak::upgrade).collect()
+    }
+
+    /// One refresh tick: every window with frame demand gets GPUI's
+    /// request-frame callback. The clock keeps running while any window
+    /// presented or still asks for frames, including a window woken by
+    /// another window's frame.
+    fn tick(&self, windows: &[Rc<ArosWindowInner>], scheduled: Instant) {
+        crate::timeline::mark(crate::timeline::Stage::Tick, self.skipped.get());
+        let mut keep = false;
+        for window in windows {
+            keep |= window.tick();
+        }
+        keep |= windows.iter().any(|window| window.is_ticking());
+        self.skipped.set(self.frames.end_tick(scheduled, Instant::now(), keep));
     }
 
     fn can_exit(&self) -> bool {
@@ -191,12 +228,15 @@ impl Platform for ArosPlatform {
         }
         on_finish_launching();
 
+        // Frames come from the refresh clock (frame_clock.rs): input and
+        // main-thread work are handled as they arrive and only mark windows
+        // for the next tick; the loop sleeps until a signal or that tick,
+        // and indefinitely while nothing asks for a frame.
         while !self.can_exit() {
-            let frame_start = Instant::now();
             if let Some(path) = &profile_path {
                 // The samples so far every thirty seconds: a profile of a
                 // session that never ends cleanly is still a profile.
-                if profile_flushed.elapsed() >= Duration::from_secs(30) {
+                if profile_flushed.elapsed() >= PROFILE_FLUSH {
                     profile_flushed = Instant::now();
                     // SAFETY: FFI; the sampler is ours and the path is a C string.
                     unsafe { crate::glue::gpa_profile_flush(path.as_ptr()) };
@@ -212,26 +252,53 @@ impl Platform for ArosPlatform {
             for window in &windows {
                 window.poll_events();
             }
-            for window in &windows {
-                window.request_frame();
+            if self.can_exit() {
+                break;
+            }
+
+            if let Some(scheduled) = self.frames.due(Instant::now()) {
+                self.tick(&windows, scheduled);
+            } else {
+                for window in &windows {
+                    window.draw_after_key();
+                }
             }
             if self.can_exit() {
                 break;
             }
 
-            // Park on the union of window signal masks — plus the dispatcher
-            // wake signal, so dispatch_on_main_thread cuts the park short —
-            // up to the frame budget.
-            let mask = windows.iter().fold(0u32, |acc, w| acc | w.sigmask())
-                // SAFETY: FFI; returns 0 before gpa_init_main.
-                | unsafe { crate::glue::gpa_wake_sigmask() };
-            let elapsed = frame_start.elapsed();
-            let budget = Duration::from_millis(FRAME_INTERVAL_MS as u64);
-            let remaining = budget.saturating_sub(elapsed).as_millis() as i32;
-            if remaining > 0 {
-                crate::timeline::mark(crate::timeline::Stage::Park, remaining as u32);
-                // SAFETY: FFI; mask==0 degrades to a plain sleep.
-                let got = unsafe { crate::glue::gpa_wait_timeout_ms(mask, remaining) };
+            // Park on the union of window signal masks and the dispatcher
+            // wake signal, until the next refresh tick if one is due.
+            // SAFETY: FFI; returns 0 before gpa_init_main.
+            let wake = unsafe { crate::glue::gpa_wake_sigmask() };
+            let mask = windows.iter().fold(wake, |acc, w| acc | w.sigmask());
+            let mut timeout = self.frames.wait(Instant::now());
+            let mut cap = |limit: Duration| {
+                timeout = Some(timeout.map_or(limit, |t| t.min(limit)));
+            };
+            if wake == 0 {
+                cap(NO_SIGNAL_POLL);
+            }
+            if self.quit_requested.get() {
+                cap(QUIT_POLL);
+            }
+            if profile_path.is_some() {
+                cap(PROFILE_FLUSH.saturating_sub(profile_flushed.elapsed()));
+            }
+            let (us, park_ms) = match timeout {
+                Some(t) => (
+                    i64::try_from(t.as_micros()).unwrap_or(i64::MAX),
+                    u32::try_from(t.as_micros().div_ceil(1000)).unwrap_or(u32::MAX - 1),
+                ),
+                None => (-1, u32::MAX),
+            };
+            if us != 0 {
+                crate::timeline::mark(crate::timeline::Stage::Park, park_ms);
+            }
+            // SAFETY: FFI; main task; a negative timeout waits for `mask`,
+            // which holds at least the wake signal (else it was capped).
+            let got = unsafe { crate::glue::gpa_wait_timeout_us(mask, us) };
+            if us != 0 {
                 crate::timeline::mark(crate::timeline::Stage::Wake, got);
             }
         }
@@ -304,8 +371,14 @@ impl Platform for ArosPlatform {
         handle: AnyWindowHandle,
         options: WindowParams,
     ) -> Result<Box<dyn PlatformWindow>> {
-        let window =
-            ArosWindow::open(handle, options, self.display.clone(), self.menu_state.clone(), self.active_window.clone())?;
+        let window = ArosWindow::open(
+            handle,
+            options,
+            self.display.clone(),
+            self.menu_state.clone(),
+            self.active_window.clone(),
+            self.frames.clone(),
+        )?;
         self.windows.borrow_mut().push(Rc::downgrade(&window.inner()));
         self.active_window.set(Some(handle));
         Ok(Box::new(window))

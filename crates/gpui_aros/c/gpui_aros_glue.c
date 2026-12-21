@@ -22,6 +22,7 @@
 #include <devices/clipboard.h>
 #include <devices/inputevent.h>
 #include <devices/timer.h>
+#include <exec/execbase.h>
 #include <exec/io.h>
 #include <exec/libraries.h>
 #include <graphics/gfx.h>
@@ -151,14 +152,13 @@ static void gpa_map_rawkey(struct IntuiMessage *im, int code, int qualifier,
         buf[0] = 0;
 }
 
-/* Main-task wakeup: the run loop parks in gpa_wait_timeout_ms; the
- * dispatcher's worker/timer threads (AROS tasks on the hosted port) nudge it
- * with a dedicated exec signal so main-thread work starts within the poll
- * granularity (~2 ms) instead of the frame budget (~33 ms). */
+/* Main-task wakeup: the run loop parks in gpa_wait_timeout_us; the
+ * dispatcher's worker and timer threads nudge it with a dedicated exec
+ * signal so main-thread work starts at once, whatever the frame clock. */
 static struct Task *gpa_main_task;
 static LONG gpa_wake_sigbit = -1;
 
-/* One long-lived timer for the run loop's timeout (see gpa_wait_timeout_ms).
+/* One long-lived timer for the run loop's refresh tick (gpa_wait_timeout_us).
  * Owned by the main task: CreateMsgPort() allocates a signal bit for the
  * calling task, and only the main task ever waits on it. */
 static struct MsgPort      *gpa_timer_port;
@@ -251,7 +251,7 @@ static LONG gpa_wake_users;
  * timer: a worker that starts later reads -1 and signals nothing, and none
  * signals a bit after it is freed. Both sides use sequentially consistent
  * atomics, so the retiring store and a worker's count are seen in one
- * order. The timer request is never in flight here: gpa_wait_timeout_ms
+ * order. The timer request is never in flight here: gpa_wait_timeout_us
  * always waits for it before returning. */
 void gpa_shutdown_main(void)
 {
@@ -589,30 +589,6 @@ unsigned gpa_window_sigmask(void *handle)
     return 1u << w->win->UserPort->mp_SigBit;
 }
 
-/* v1 wait: poll SetSignal() + usleep() instead of Wait() on
- * mask | timer.device. Simpler and safe (no timer.device unit setup); the
- * cost is up to ~2 ms of extra latency per wakeup, fine for a 30 fps loop.
- * SetSignal(0, mask) reads and clears the signals in one call. */
-/* Park the run loop until one of `mask`'s signals arrives or `ms` elapses.
- *
- * This is the app's idle path, so it must be a real exec Wait(), not a poll.
- * The previous implementation looped on `usleep(2000)` + SetSignal(), which
- * was pathological on this port:
- *   - posixc usleep() -> nanosleep() does CreateMsgPort + CreateIORequest +
- *     OpenDevice("timer.device") + DoIO + CloseDevice + Delete* on EVERY
- *     call, so idling cost ~500 device open/close cycles and ~1000 allocs a
- *     second (OpenDevice/CloseDevice Forbid() internally -> a scheduler /
- *     sigprocmask storm, pinning the guest CPU at 100%);
- *   - that hammering contended timer.device against every worker task whose
- *     I/O also slept, and a lost timer reply left the UI task blocked in
- *     DoIO *forever* with IDCMP already signalled -- the "freezes after a
- *     few clicks" hang (input queued, UI asleep on a reply that never came);
- *   - and it added up to 2 ms of latency to every input event.
- * Blocking on Wait() fixes all three: zero timer traffic while idle, instant
- * wake on IDCMP/dispatcher signals, and one long-lived timer request (opened
- * in gpa_init_main) for the timeout instead of 500 disposable ones a second.
- *
- * Main-task only (the timer port's signal bit belongs to that task). */
 /* Shutdown uses only the existing owner signal. No deadline timer is needed;
  * every joined worker publishes completion before signalling this task. */
 int gpa_wait_dispatcher_shutdown(void)
@@ -623,43 +599,70 @@ int gpa_wait_dispatcher_shutdown(void)
     return 0;
 }
 
-/* Returns the signals of `mask` that ended the wait, 0 after a timeout. */
-unsigned gpa_wait_timeout_ms(unsigned mask, int ms)
+/* Park the run loop until one of `mask`'s signals arrives or `us`
+ * microseconds pass; a negative `us` waits for the signals alone (the frame
+ * clock is paused, nothing is due). Returns the signals of `mask` that ended
+ * the wait, 0 after the timeout.
+ *
+ * This is the app's idle path, so it is a real exec Wait(), never a poll:
+ * zero timer traffic while idle, an instant wake on IDCMP and dispatcher
+ * signals, and one long-lived timer request (opened in gpa_init_main) for
+ * the refresh tick. (An earlier loop polled with usleep(), which opens and
+ * closes timer.device on every call in posixc: it pinned the CPU and lost
+ * timer replies, leaving the UI asleep with input queued.) The request is always collected before returning, so
+ * none is in flight while GPUI code runs: a program that ends abnormally
+ * leaves no reply aimed at its freed port.
+ *
+ * Main task only (the timer port's signal bit belongs to that task). */
+unsigned gpa_wait_timeout_us(unsigned mask, long long us)
 {
     ULONG timer_sig, got;
 
-    /* Already signalled: consume and go (test-and-clear, as before) so a busy
-     * frame never touches the timer at all. */
+    /* Already signalled: consume and go (test-and-clear) so a busy frame
+     * never touches the timer at all. */
     if (mask && (got = SetSignal(0, mask) & mask))
         return got;
 
-    if (ms <= 0)
+    if (us == 0)
         return 0;
 
-    if (!gpa_timer_req) {
-        /* No timer (OpenDevice failed): block on the signals alone rather
-         * than spin. mask==0 would hang, so only Wait() when we have one. */
+    if (us < 0)
         return mask ? Wait(mask) & mask : 0;
+
+    if (!gpa_timer_req) {
+        /* No timer (OpenDevice failed): sleep in DOS ticks rather than spin
+         * or wait for a signal that may never come. Coarse, but frames
+         * still advance. */
+        Delay((ULONG)((us + 19999) / 20000));
+        return mask ? SetSignal(0, mask) & mask : 0;
     }
 
     timer_sig = 1u << gpa_timer_port->mp_SigBit;
     SetSignal(0, timer_sig);            /* drop any stale reply signal */
 
     gpa_timer_req->tr_node.io_Command = TR_ADDREQUEST;
-    gpa_timer_req->tr_time.tv_secs    = ms / 1000;
-    gpa_timer_req->tr_time.tv_micro   = (ms % 1000) * 1000;
+    gpa_timer_req->tr_time.tv_secs    = (ULONG)(us / 1000000);
+    gpa_timer_req->tr_time.tv_micro   = (ULONG)(us % 1000000);
     SendIO((struct IORequest *)gpa_timer_req);
 
     got = Wait(mask | timer_sig) & mask;
 
     /* Cancel if it hasn't fired, then always reap so the request is reusable
-     * next frame (AbortIO on a completed request is a no-op, but WaitIO must
-     * still collect the reply either way). */
+     * (AbortIO on a completed request is a no-op, but WaitIO must still
+     * collect the reply either way). */
     if (!CheckIO((struct IORequest *)gpa_timer_req))
         AbortIO((struct IORequest *)gpa_timer_req);
     WaitIO((struct IORequest *)gpa_timer_req);
     SetSignal(0, timer_sig);
     return got;
+}
+
+/* The display refresh rate the system works with: exec's VBlank frequency,
+ * the rate of the INTB_VERTB heartbeat (60 Hz on Apple Silicon, where it is
+ * a timer, not a scanout signal). 0 when exec reports none. */
+unsigned gpa_refresh_hz(void)
+{
+    return SysBase ? SysBase->VBlankFrequency : 0;
 }
 
 void gpa_inner_size(void *handle, int *out_w, int *out_h)
