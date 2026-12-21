@@ -690,11 +690,14 @@ fn asl_request(req: AslRequest) -> Result<Option<Vec<PathBuf>>> {
 }
 
 /// The CPUs a GPUI process runs on. Native AROS starts every task on the
-/// boot CPU only: a program has to say that it may run on the others. GPUI
-/// programs may, so the default is every CPU; `GPUI_AROS_CPUS` names a list
-/// instead ("4-7" for the M1's performance cores), or `boot` to stay put.
+/// boot CPU only: a program has to say that it may run on the others.
+/// `GPUI_AROS_CPUS` names them ("any", or a list such as "4-7" for the M1's
+/// performance cores). The default stays `boot`: on the M1, a GPUI process
+/// that starts off the boot CPU freezes the system during its start-up
+/// (moved there after its first window, it runs), so every CPU waits until
+/// that start-up path is fixed.
 fn set_process_cpus(spec: Option<&str>) {
-    let spec = spec.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("any");
+    let spec = spec.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("boot");
     if spec == "boot" {
         return;
     }
