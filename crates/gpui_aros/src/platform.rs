@@ -596,16 +596,22 @@ impl Platform for ArosPlatform {
         }
     }
 
-    fn write_credentials(&self, _url: &str, _username: &str, _password: &[u8]) -> Task<Result<()>> {
-        Task::ready(Ok(()))
+    // No keychain on AROS: a file of the user's, see credentials.rs.
+    fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>> {
+        Task::ready(crate::credentials::write(
+            &crate::credentials::default_path(),
+            url,
+            username,
+            password,
+        ))
     }
 
-    fn read_credentials(&self, _url: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
-        Task::ready(Ok(None))
+    fn read_credentials(&self, url: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
+        Task::ready(crate::credentials::read(&crate::credentials::default_path(), url))
     }
 
-    fn delete_credentials(&self, _url: &str) -> Task<Result<()>> {
-        Task::ready(Ok(()))
+    fn delete_credentials(&self, url: &str) -> Task<Result<()>> {
+        Task::ready(crate::credentials::delete(&crate::credentials::default_path(), url))
     }
 
     fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout> {

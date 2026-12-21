@@ -29,6 +29,8 @@ mod renderer;
 mod main_queue;
 #[cfg(any(target_os = "aros", test))]
 mod requesters;
+#[cfg(any(target_os = "aros", test))]
+mod credentials;
 
 #[cfg(test)]
 mod conformance;
