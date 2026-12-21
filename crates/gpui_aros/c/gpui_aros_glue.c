@@ -1550,10 +1550,13 @@ static int gpa_in_process(struct Task *t, struct Task *self)
     return 0;
 }
 
-/* Let the calling process and the threads it has started so far run on the
- * CPUs of `spec` ("any", or a list such as "4-7" or "0,4-7"); threads started
- * later inherit the mask. The number of tasks changed, -1 if the system has
- * no affinity (single-CPU build, no task.resource) or `spec` is invalid. */
+/* Send the threads of the calling process to the CPUs of `spec` ("any", or
+ * a list such as "4-7" or "0,4-7"): those started so far, and through the
+ * main task's child mask (task.resource 4) every thread started later. The
+ * main task itself stays where it is: it opens windows, draws and runs GL,
+ * and that start-up path froze the M1 off the boot CPU. The number of
+ * threads changed, -1 if the system has no affinity (single-CPU build, no
+ * task.resource 4) or `spec` is invalid. */
 int gpa_set_process_cpus(const char *spec)
 {
     struct Task *self = FindTask(NULL), *t;
@@ -1568,7 +1571,8 @@ int gpa_set_process_cpus(const char *spec)
         gpa_TaskResBase = OpenResource("task.resource");
     if (!gpa_KernelBase)
         gpa_KernelBase = OpenResource("kernel.resource");
-    if (!gpa_TaskResBase || !gpa_KernelBase)
+    if (!gpa_TaskResBase || !gpa_KernelBase ||
+        ((struct Library *)gpa_TaskResBase)->lib_Version < 4)
         return -1;
     if (any)
         mask = (APTR)TASKAFFINITY_ANY;
@@ -1580,10 +1584,15 @@ int gpa_set_process_cpus(const char *spec)
             if (bits & (1U << c))
                 KrnGetCPUMask(c, mask);
     }
+    if (!SetTaskChildAffinity(self, mask)) {
+        if (!any)
+            KrnFreeCPUMask(mask);
+        return -1;
+    }
     tl = LockTaskList(LTF_ALL);
     if (tl) {
         while ((t = NextTaskEntry(tl, LTF_ALL)) != NULL)
-            if (gpa_in_process(t, self) && SetTaskAffinity(t, mask))
+            if (t != self && gpa_in_process(t, self) && SetTaskAffinity(t, mask))
                 changed++;
         UnLockTaskList(tl, LTF_ALL);
     }
