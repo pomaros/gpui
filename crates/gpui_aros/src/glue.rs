@@ -80,6 +80,9 @@ unsafe extern "C" {
     /// Exec's VBlank frequency (the INTB_VERTB heartbeat), 0 if unknown.
     pub(crate) fn gpa_refresh_hz() -> c_uint;
     pub(crate) fn gpa_wait_dispatcher_shutdown() -> c_int;
+    /// Hands a NUL-terminated URL to openurl.library: 1 when it took it,
+    /// 0 when the library is missing or refused it. Any task.
+    pub(crate) fn gpa_open_url(url: *const std::os::raw::c_char) -> c_int;
 
     pub(crate) fn gpa_inner_size(handle: *mut c_void, out_w: *mut c_int, out_h: *mut c_int);
 

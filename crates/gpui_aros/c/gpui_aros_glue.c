@@ -15,6 +15,7 @@
 #include <proto/asl.h>
 #include <proto/dos.h>
 #include <proto/timer.h>
+#include <proto/openurl.h>
 
 #include <intuition/intuition.h>
 #include <intuition/pointerclass.h>
@@ -1653,4 +1654,19 @@ int gpa_set_process_cpus(const char *spec)
     if (!any)
         KrnFreeCPUMask(mask);
     return tl ? changed : -1;
+}
+
+/* A URL for the user's browser: openurl.library starts or reuses the one
+ * chosen in the OpenURL preferences, as every AROS program that opens links
+ * does. Opened per call, so any task may call it and nothing stays open. */
+int gpa_open_url(const char *url)
+{
+    struct Library *OpenURLBase = OpenLibrary("openurl.library", 0);
+    ULONG taken;
+
+    if (!OpenURLBase)
+        return 0;
+    taken = URL_OpenA((STRPTR)url, NULL);
+    CloseLibrary(OpenURLBase);
+    return taken != 0;
 }

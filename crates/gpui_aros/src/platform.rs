@@ -389,7 +389,27 @@ impl Platform for ArosPlatform {
         WindowAppearance::Light
     }
 
-    fn open_url(&self, _url: &str) {}
+    // openurl.library may start the browser: off the main task, so a slow
+    // start does not hold up a frame.
+    fn open_url(&self, url: &str) {
+        let Ok(url) = CString::new(url) else {
+            log::warn!("open_url: the URL holds a NUL byte");
+            return;
+        };
+        let spawned = std::thread::Builder::new()
+            .name("gpui-aros-open-url".into())
+            .spawn(move || {
+                if unsafe { crate::glue::gpa_open_url(url.as_ptr()) } == 0 {
+                    log::warn!(
+                        "open_url: openurl.library is missing or refused {}",
+                        url.to_string_lossy()
+                    );
+                }
+            });
+        if let Err(error) = spawned {
+            log::warn!("open_url: no thread to open the URL: {error}");
+        }
+    }
 
     fn on_open_urls(&self, callback: Box<dyn FnMut(Vec<String>)>) {
         self.callbacks.borrow_mut().open_urls = Some(callback);
