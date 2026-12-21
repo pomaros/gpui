@@ -694,9 +694,8 @@ fn asl_request(req: AslRequest) -> Result<Option<Vec<PathBuf>>> {
 /// others. `GPUI_AROS_CPUS` names them: `performance` (the default: the
 /// CPUs the kernel rates most capable, the M1's four Firestorm cores),
 /// `any`, `boot`, or a list such as "4-7"; the threads started so far move
-/// there and every later one starts there. The main task, which opens the
-/// windows, draws and runs GL, stays on the boot CPU: started elsewhere,
-/// that path froze the M1.
+/// there and every later one starts there, the main task (windows,
+/// drawing, GL) with them.
 fn set_process_cpus(spec: Option<&str>) {
     let explicit = spec.map(str::trim).filter(|s| !s.is_empty());
     let spec = explicit.unwrap_or("performance");

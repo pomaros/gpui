@@ -1598,12 +1598,14 @@ static int gpa_in_process(struct Task *t, struct Task *self)
 }
 
 /* Send the threads of the calling process to the CPUs of `spec` ("any",
- * "performance", or a list such as "4-7" or "0,4-7"): those started so far, and through the
- * main task's child mask (task.resource 4) every thread started later. The
- * main task itself stays where it is: it opens windows, draws and runs GL,
- * and that start-up path froze the M1 off the boot CPU. The number of
- * threads changed, -1 if the system has no affinity (single-CPU build, no
- * task.resource 4) or `spec` is invalid. */
+ * "performance", or a list such as "4-7" or "0,4-7"): those started so far,
+ * every thread started later through the main task's child mask
+ * (task.resource 4), and the main task itself, which opens the windows,
+ * draws and runs GL. (Kept on the boot CPU until kernel f864b0ea19: a
+ * thread exit raced the memory lock there and halted a CPU, which looked
+ * like a GL start-up freeze.) The number of tasks changed, -1 if the system
+ * has no affinity (single-CPU build, no task.resource 4) or `spec` is
+ * invalid. */
 int gpa_set_process_cpus(const char *spec)
 {
     struct Task *self = FindTask(NULL), *t;
@@ -1643,6 +1645,10 @@ int gpa_set_process_cpus(const char *spec)
             if (t != self && gpa_in_process(t, self) && SetTaskAffinity(t, mask))
                 changed++;
         UnLockTaskList(tl, LTF_ALL);
+        /* Last and outside the task list lock: the main task may leave
+         * this CPU as soon as its own mask changes. */
+        if (SetTaskAffinity(self, mask))
+            changed++;
     }
     if (!any)
         KrnFreeCPUMask(mask);
