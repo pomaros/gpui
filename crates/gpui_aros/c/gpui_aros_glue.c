@@ -1503,6 +1503,15 @@ unsigned long gpa_profile_stop(const char *path)
 #include <stdlib.h>
 static APTR gpa_TaskResBase;
 static APTR gpa_KernelBase;
+#ifndef SetTaskChildAffinity
+/* task.resource 4 (LVO 28): newer than the SDK the Rust SDK was made from.
+ * gpa_set_process_cpus() checks the resource version before calling it. */
+#define SetTaskChildAffinity(task, affinity) \
+    AROS_LC2(BOOL, SetTaskChildAffinity, \
+        AROS_LCA(struct Task *, (task), A0), \
+        AROS_LCA(APTR, (affinity), A1), \
+        APTR, gpa_TaskResBase, 28, Task)
+#endif
 
 static int gpa_parse_cpus(const char *s, ULONG *bits, int *any)
 {
