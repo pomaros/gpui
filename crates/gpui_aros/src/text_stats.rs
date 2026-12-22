@@ -12,8 +12,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use gpui::{
-    Bounds, DevicePixels, Font, FontId, FontMetrics, FontRun, GlyphId, Hsla, LineLayout,
-    MissingGlyphSink, Pixels, PlatformTextSystem, RenderGlyphParams, Size, TextRenderingMode,
+    Bounds, DevicePixels, Font, FontData, FontId, FontMetrics, FontRun, GenericFontFamily, GlyphId,
+    Hsla, LineLayout, MissingGlyphSink, Pixels, PlatformTextSystem, RenderGlyphParams,
+    SharedString, Size, TextRenderingMode,
 };
 
 pub(crate) const METHODS: [&str; 6] = [
@@ -65,6 +66,20 @@ impl PlatformTextSystem for TimedTextSystem {
     }
     fn font_id(&self, descriptor: &Font) -> Result<FontId> {
         self.0.font_id(descriptor)
+    }
+    fn generic_font_family(&self, family: GenericFontFamily) -> Option<SharedString> {
+        self.0.generic_font_family(family)
+    }
+    fn font_data(&self, font_id: FontId) -> Option<FontData> {
+        self.0.font_data(font_id)
+    }
+    fn fallback_font(
+        &self,
+        font_id: FontId,
+        character: char,
+        excluded: &[FontId],
+    ) -> Option<FontId> {
+        self.0.fallback_font(font_id, character, excluded)
     }
     fn prewarm_fonts(&self, font_ids: &[FontId]) {
         self.0.prewarm_fonts(font_ids)

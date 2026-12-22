@@ -11,12 +11,12 @@
 use crate::{
     AnyView, AnyWindowHandle, App, AppCell, AppContext, AssetSource, BackgroundExecutor, Bounds,
     Context, Entity, EntityId, ForegroundExecutor, Global, Pixels, PlatformHeadlessRenderer,
-    PlatformTextSystem, Render, Reservation, Size, Task, TestDispatcher, TestPlatform, TextSystem,
-    Window, WindowBounds, WindowHandle, WindowOptions,
+    PlatformTextSystem, Render, Reservation, Size, Task, TestDispatcher, TextSystem, Window,
+    WindowBounds, WindowHandle, WindowOptions,
     app::{GpuiBorrow, GpuiMode, test_context::test_window},
+    platform::TestPlatform,
 };
 use anyhow::Result;
-use image::RgbaImage;
 use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
 
 /// A cross-platform headless app context for tests that need real text shaping.
@@ -28,7 +28,7 @@ use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
 /// # Usage
 ///
 /// ```ignore
-/// let text_system = Arc::new(gpui_wgpu::CosmicTextSystem::new("fallback"));
+/// let text_system = Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new("fallback"));
 /// let mut cx = HeadlessAppContext::with_platform(
 ///     text_system,
 ///     Arc::new(Assets),
@@ -73,14 +73,12 @@ impl HeadlessAppContext {
             .unwrap_or(0);
 
         let dispatcher = TestDispatcher::new(seed);
-        let arc_dispatcher = Arc::new(dispatcher.clone());
-        let background_executor = BackgroundExecutor::new(arc_dispatcher.clone());
-        let foreground_executor = ForegroundExecutor::new(arc_dispatcher);
+        let foreground_executor = ForegroundExecutor::new(Arc::new(dispatcher.clone()));
+        let background_executor = foreground_executor.background_executor();
 
         let renderer_factory: Box<dyn Fn() -> Result<Option<Box<dyn PlatformHeadlessRenderer>>>> =
             Box::new(renderer_factory);
         let platform = TestPlatform::with_platform(
-            background_executor.clone(),
             foreground_executor.clone(),
             platform_text_system.clone(),
             Some(renderer_factory),
@@ -174,7 +172,7 @@ impl HeadlessAppContext {
     ///
     /// Requires that the context was created with a renderer factory that
     /// returns `Some` via [`HeadlessAppContext::with_platform`].
-    pub fn capture_screenshot(&mut self, window: AnyWindowHandle) -> Result<RgbaImage> {
+    pub fn capture_screenshot(&mut self, window: AnyWindowHandle) -> Result<crate::BgraImage> {
         let mut app = self.app.borrow_mut();
         app.update_window(window, |_, window, _| window.render_to_image())?
     }

@@ -19,8 +19,6 @@ use std::{
 };
 use taffy::prelude::{TaffyGridLine, TaffyGridSpan};
 
-use crate::{App, DisplayId};
-
 /// Axis in a 2D cartesian space.
 #[derive(Copy, Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub enum Axis {
@@ -734,39 +732,6 @@ pub fn bounds<T: Clone + Debug + Default + PartialEq>(
     size: Size<T>,
 ) -> Bounds<T> {
     Bounds { origin, size }
-}
-
-impl Bounds<Pixels> {
-    /// Generate a centered bounds for the given display or primary display if none is provided
-    pub fn centered(display_id: Option<DisplayId>, size: Size<Pixels>, cx: &App) -> Self {
-        let display = display_id
-            .and_then(|id| cx.find_display(id))
-            .or_else(|| cx.primary_display());
-
-        display
-            .map(|display| {
-                let visible_bounds = display.visible_bounds();
-                Bounds::centered_at(visible_bounds.center(), size.min(&visible_bounds.size))
-            })
-            .unwrap_or_else(|| Bounds {
-                origin: point(px(0.), px(0.)),
-                size,
-            })
-    }
-
-    /// Generate maximized bounds for the given display or primary display if none is provided
-    pub fn maximized(display_id: Option<DisplayId>, cx: &App) -> Self {
-        let display = display_id
-            .and_then(|id| cx.find_display(id))
-            .or_else(|| cx.primary_display());
-
-        display
-            .map(|display| display.bounds())
-            .unwrap_or_else(|| Bounds {
-                origin: point(px(0.), px(0.)),
-                size: size(px(1024.), px(768.)),
-            })
-    }
 }
 
 impl<T> Bounds<T>
@@ -2759,13 +2724,62 @@ impl From<Percentage> for Radians {
     Neg,
     Div,
     DivAssign,
-    PartialEq,
     Serialize,
     Deserialize,
     JsonSchema,
 )]
 #[repr(transparent)]
 pub struct Pixels(pub(crate) f32);
+
+/// Logical pixels for large coordinates. Convert to `Pixels` after subtracting
+/// the viewport origin so the result retains subpixel precision.
+#[derive(Clone, Copy, Debug, Default, PartialEq, PartialOrd, Add, AddAssign, Sub, Neg, Div)]
+#[repr(transparent)]
+pub(crate) struct PrecisePixels(f64);
+
+impl PrecisePixels {
+    pub(crate) const ZERO: Self = Self(0.);
+
+    pub(crate) fn max(self, other: Self) -> Self {
+        Self(self.0.max(other.0))
+    }
+
+    pub(crate) fn clamp(self, min: Self, max: Self) -> Self {
+        Self(self.0.clamp(min.0, max.0))
+    }
+
+    pub(crate) fn round_to_hundredth(self) -> Self {
+        Self((self.0 * 100.).round() / 100.)
+    }
+}
+
+impl From<Pixels> for PrecisePixels {
+    fn from(value: Pixels) -> Self {
+        Self(value.to_f64())
+    }
+}
+
+impl From<PrecisePixels> for Pixels {
+    fn from(value: PrecisePixels) -> Self {
+        Self::from(value.0)
+    }
+}
+
+impl Mul<usize> for PrecisePixels {
+    type Output = Self;
+
+    fn mul(self, rhs: usize) -> Self {
+        Self(self.0 * rhs as f64)
+    }
+}
+
+impl Div for PrecisePixels {
+    type Output = f64;
+
+    fn div(self, rhs: Self) -> f64 {
+        self.0 / rhs.0
+    }
+}
 
 impl Div for Pixels {
     type Output = f32;
@@ -2971,6 +2985,17 @@ impl Pixels {
     }
 }
 
+// Match canonical_float_bits: signed zeros compare equal, NaNs retain their bits.
+pub(crate) fn canonical_float_cmp(a: f32, b: f32) -> cmp::Ordering {
+    a.partial_cmp(&b).unwrap_or_else(|| a.total_cmp(&b))
+}
+
+impl PartialEq for Pixels {
+    fn eq(&self, other: &Self) -> bool {
+        canonical_float_bits(self.0) == canonical_float_bits(other.0)
+    }
+}
+
 impl Eq for Pixels {}
 
 impl PartialOrd for Pixels {
@@ -2981,9 +3006,7 @@ impl PartialOrd for Pixels {
 
 impl Ord for Pixels {
     fn cmp(&self, other: &Self) -> cmp::Ordering {
-        self.0
-            .partial_cmp(&other.0)
-            .unwrap_or_else(|| self.0.total_cmp(&other.0))
+        canonical_float_cmp(self.0, other.0)
     }
 }
 
@@ -3169,7 +3192,7 @@ impl From<usize> for DevicePixels {
 /// a single logical pixel may correspond to multiple physical pixels. By using `ScaledPixels`,
 /// dimensions and positions can be specified in a way that scales appropriately across different
 /// display resolutions.
-#[derive(Clone, Copy, Default, Add, AddAssign, Sub, SubAssign, Neg, Div, DivAssign, PartialEq)]
+#[derive(Clone, Copy, Default, Add, AddAssign, Sub, SubAssign, Neg, Div, DivAssign)]
 #[repr(transparent)]
 pub struct ScaledPixels(pub f32);
 
@@ -3207,6 +3230,12 @@ impl ScaledPixels {
     }
 }
 
+impl PartialEq for ScaledPixels {
+    fn eq(&self, other: &Self) -> bool {
+        canonical_float_bits(self.0) == canonical_float_bits(other.0)
+    }
+}
+
 impl Eq for ScaledPixels {}
 
 impl PartialOrd for ScaledPixels {
@@ -3215,11 +3244,11 @@ impl PartialOrd for ScaledPixels {
     }
 }
 
-// `BoundsTree` encodes this ordering as integers in `total_order_bits`, so
+// `BoundsTree` encodes this ordering as integers in `encode_scaled_pixels`, so
 // changing it must change that too.
 impl Ord for ScaledPixels {
     fn cmp(&self, other: &Self) -> cmp::Ordering {
-        self.0.total_cmp(&other.0)
+        canonical_float_cmp(self.0, other.0)
     }
 }
 
@@ -3356,10 +3385,6 @@ impl Rems {
     /// Convert this Rem value to pixels.
     pub fn to_pixels(self, rem_size: Pixels) -> Pixels {
         self * rem_size
-    }
-    /// Convert from pixels to Rem
-    pub fn from_pixels(length: Pixels, window: &gpui::Window) -> Self {
-        Self(length / window.rem_size())
     }
 }
 

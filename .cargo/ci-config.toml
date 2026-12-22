@@ -11,6 +11,12 @@
 [target.'cfg(all())']
 rustflags = ["-D", "warnings"]
 
+# MSVC's linker stamps each DLL with the build time unless given /Brepro. sccache
+# never caches proc-macro crates, so their DLLs are relinked on every run, and the
+# changing bytes give every crate that loads one a new sccache key.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "link-arg=/Brepro"]
+
 # We don't need fullest debug information for dev stuff (tests etc.) in CI.
 [profile.dev]
 debug = "limited"

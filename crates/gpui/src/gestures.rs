@@ -10,13 +10,13 @@ use std::collections::VecDeque;
 use std::mem;
 use std::time::Duration;
 
-use scheduler::Instant;
+use gpui_scheduler::Instant;
 use smallvec::SmallVec;
 
 use crate::{
-    Axis, GestureEvent, InputEvent, IsZero, Modifiers, MouseButton, MouseDownEvent, MouseEvent,
-    MouseUpEvent, Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent, ScrollSource, TouchEvent,
-    TouchId, TouchPhase, point, px, seal::Sealed,
+    Axis, IsZero, LongPressEvent, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels,
+    Point, ScrollDelta, ScrollEvent, ScrollSource, TouchDragEvent, TouchEvent, TouchId, TouchPhase,
+    point, px,
 };
 
 const SCROLL_EVENT_SEPARATION: Duration = Duration::from_millis(28);
@@ -376,100 +376,6 @@ impl GestureKinds {
     };
 }
 
-/// A direct touch drag claimed by an element before touch input becomes a tap,
-/// long press, or scrolling gesture.
-#[derive(Clone, Debug)]
-pub struct TouchDragEvent {
-    /// The phase of the touch drag.
-    pub phase: TouchPhase,
-    /// The position where the touch started.
-    pub start_position: Point<Pixels>,
-    /// The touch's current position.
-    pub position: Point<Pixels>,
-}
-
-impl Sealed for TouchDragEvent {}
-impl InputEvent for TouchDragEvent {
-    fn to_platform_input(self) -> PlatformInput {
-        PlatformInput::TouchDrag(self)
-    }
-}
-impl GestureEvent for TouchDragEvent {}
-impl MouseEvent for TouchDragEvent {}
-
-/// A back-navigation gesture, such as the iOS swipe from the leading screen
-/// edge.
-///
-/// Elements receive it through
-/// [`InteractiveElement::on_back_gesture`](crate::InteractiveElement::on_back_gesture).
-/// The innermost element under [`Self::start_position`] claims the whole
-/// gesture when it starts; the platform cancels the gesture if no element does.
-/// Every phase is delivered at the start position, so the claiming element
-/// should stay in place while it animates its contents.
-#[derive(Clone, Debug, Default)]
-pub struct BackGestureEvent {
-    /// The phase of the gesture.
-    pub phase: BackGesturePhase,
-    /// Where the gesture started.
-    pub start_position: Point<Pixels>,
-    /// How far the gesture has travelled toward going back, from 0 to 1.
-    pub progress: f32,
-}
-
-/// The phase of a [`BackGestureEvent`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum BackGesturePhase {
-    /// The gesture began. Claiming it here routes the remaining phases to the
-    /// same element.
-    #[default]
-    Started,
-    /// The gesture moved; [`BackGestureEvent::progress`] changed.
-    Progressed,
-    /// The gesture ended and the platform decided to go back.
-    Committed,
-    /// The gesture ended without going back.
-    Cancelled,
-}
-
-impl Sealed for BackGestureEvent {}
-impl InputEvent for BackGestureEvent {
-    fn to_platform_input(self) -> PlatformInput {
-        PlatformInput::BackGesture(self)
-    }
-}
-impl GestureEvent for BackGestureEvent {}
-impl MouseEvent for BackGestureEvent {}
-
-/// A phased long-press gesture recognized from a touch.
-#[derive(Clone, Debug)]
-pub struct LongPressEvent {
-    /// The phase of the long press.
-    pub phase: TouchPhase,
-    /// The position where the touch started.
-    pub start_position: Point<Pixels>,
-    /// The touch's current position.
-    pub position: Point<Pixels>,
-}
-
-impl Default for LongPressEvent {
-    fn default() -> Self {
-        Self {
-            phase: TouchPhase::Started,
-            start_position: Point::default(),
-            position: Point::default(),
-        }
-    }
-}
-
-impl Sealed for LongPressEvent {}
-impl InputEvent for LongPressEvent {
-    fn to_platform_input(self) -> PlatformInput {
-        PlatformInput::LongPress(self)
-    }
-}
-impl GestureEvent for LongPressEvent {}
-impl MouseEvent for LongPressEvent {}
-
 /// Platform gesture recognition services.
 ///
 /// If your mobile platform supports native gesture recognition, use this
@@ -586,6 +492,8 @@ struct ActiveTouch {
     /// Retained across stationary samples so prediction corrections cannot
     /// reverse a pan when integer browser coordinates repeat.
     last_movement: Point<Pixels>,
+    /// Samples at [`TouchEvent::timestamp`] when the platform reports it, at
+    /// dispatch time otherwise.
     velocity_tracker: VelocityTracker,
 }
 
@@ -635,6 +543,11 @@ impl TouchGestureRecognizer {
         event: &TouchEvent,
         now: Instant,
     ) -> SmallVec<[RecognizedTouchGesture; 2]> {
+        // When the contact was sampled, for velocity estimation: the
+        // platform's timestamp, clamped so a skewed clock cannot put a sample
+        // in the future. The rest of the state machine (long-press deadlines,
+        // tap timing, when momentum starts) runs on dispatch time.
+        let sampled_at = event.timestamp.map_or(now, |timestamp| timestamp.min(now));
         let mut recognized = SmallVec::new();
         match event.phase {
             TouchPhase::Started => {
@@ -650,7 +563,7 @@ impl TouchGestureRecognizer {
                 };
                 if matches!(self.state, TouchGestureState::Idle) {
                     let mut velocity_tracker = VelocityTracker::default();
-                    velocity_tracker.push(now, event.position);
+                    velocity_tracker.push(sampled_at, event.position);
                     let touch = ActiveTouch {
                         id: event.id,
                         start_position: event.position,
@@ -690,7 +603,7 @@ impl TouchGestureRecognizer {
                     long_press_offered,
                     touch_drag_offered,
                 } if touch.id == event.id => {
-                    touch.velocity_tracker.push(now, event.position);
+                    touch.velocity_tracker.push(sampled_at, event.position);
                     touch.last_position = event.position;
                     let accumulated = event.position - touch.start_position;
                     if accumulated.magnitude() > f64::from(self.tuning.touch_slop) {
@@ -742,7 +655,7 @@ impl TouchGestureRecognizer {
                     if raw_delta != Point::default() {
                         touch.last_movement = raw_delta;
                     }
-                    touch.velocity_tracker.push(now, event.position);
+                    touch.velocity_tracker.push(sampled_at, event.position);
                     touch.last_position = event.position;
                     let mut target = event.predicted_position.unwrap_or(event.position);
                     let mut delta = target - touch.emitted_position;
@@ -785,7 +698,12 @@ impl TouchGestureRecognizer {
                     }));
                     self.state = TouchGestureState::TouchDragging(touch);
                 }
-                other => self.state = other,
+                other @ (TouchGestureState::Idle
+                | TouchGestureState::Pending { .. }
+                | TouchGestureState::Panning { .. }
+                | TouchGestureState::Caught(_)
+                | TouchGestureState::LongPressing(_)
+                | TouchGestureState::TouchDragging(_)) => self.state = other,
             },
             TouchPhase::Ended => match mem::replace(&mut self.state, TouchGestureState::Idle) {
                 TouchGestureState::Pending { touch, .. } if touch.id == event.id => {
@@ -840,7 +758,7 @@ impl TouchGestureRecognizer {
                             .velocity_tracker
                             .latest_sample_time()
                             .is_none_or(|latest| {
-                                now.duration_since(latest) > VELOCITY_ASSUME_STOPPED_GAP
+                                sampled_at.duration_since(latest) > VELOCITY_ASSUME_STOPPED_GAP
                             });
                     let mut velocity = if finger_stopped {
                         Point::default()
@@ -907,7 +825,12 @@ impl TouchGestureRecognizer {
                         position: event.position,
                     }));
                 }
-                other => self.state = other,
+                other @ (TouchGestureState::Idle
+                | TouchGestureState::Pending { .. }
+                | TouchGestureState::Panning { .. }
+                | TouchGestureState::Caught(_)
+                | TouchGestureState::LongPressing(_)
+                | TouchGestureState::TouchDragging(_)) => self.state = other,
             },
             TouchPhase::Cancelled => match mem::replace(&mut self.state, TouchGestureState::Idle) {
                 TouchGestureState::Pending { touch, .. } if touch.id == event.id => {}
@@ -934,7 +857,12 @@ impl TouchGestureRecognizer {
                         position: event.position,
                     }));
                 }
-                other => self.state = other,
+                other @ (TouchGestureState::Idle
+                | TouchGestureState::Pending { .. }
+                | TouchGestureState::Panning { .. }
+                | TouchGestureState::Caught(_)
+                | TouchGestureState::LongPressing(_)
+                | TouchGestureState::TouchDragging(_)) => self.state = other,
             },
         }
         recognized
@@ -984,7 +912,12 @@ impl TouchGestureRecognizer {
                 long_press_offered: true,
                 ..
             } => TouchGestureState::LongPressing(touch),
-            other => other,
+            other @ (TouchGestureState::Idle
+            | TouchGestureState::Pending { .. }
+            | TouchGestureState::Panning { .. }
+            | TouchGestureState::Caught(_)
+            | TouchGestureState::LongPressing(_)
+            | TouchGestureState::TouchDragging(_)) => other,
         };
     }
 
@@ -1019,7 +952,12 @@ impl TouchGestureRecognizer {
                 touch_drag_offered: true,
                 ..
             } => TouchGestureState::TouchDragging(touch),
-            other => other,
+            other @ (TouchGestureState::Idle
+            | TouchGestureState::Pending { .. }
+            | TouchGestureState::Panning { .. }
+            | TouchGestureState::Caught(_)
+            | TouchGestureState::LongPressing(_)
+            | TouchGestureState::TouchDragging(_)) => other,
         };
     }
 
@@ -1088,7 +1026,12 @@ struct VelocityTracker {
 }
 
 impl VelocityTracker {
+    /// Records a sample. A time earlier than the newest sample's is taken as
+    /// the newest sample's, so sample times never run backwards.
     fn push(&mut self, time: Instant, position: Point<Pixels>) {
+        let time = self
+            .latest_sample_time()
+            .map_or(time, |latest| time.max(latest));
         self.samples.push_back((time, position));
         while self.samples.len() > VELOCITY_MAX_SAMPLES {
             self.samples.pop_front();
@@ -2087,6 +2030,76 @@ mod tests {
     }
 
     #[test]
+    fn release_velocity_follows_sample_times_not_arrival() {
+        // A finger moving steadily up at 1000 px/s, sampled every 16 ms. A
+        // slow frame held samples 2–5 back, and they arrived together once
+        // it ended: by arrival time the finger jumped 64 px in no time at all.
+        let start = Instant::now();
+        let sampled = |step: u64| start + Duration::from_millis(16 * step);
+        let event = |phase, step: u64| TouchEvent {
+            timestamp: Some(sampled(step)),
+            ..touch_event(TouchId(1), phase, 50., 400. - 16. * step as f32)
+        };
+        let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
+        recognizer.handle_event_at(&event(TouchPhase::Started, 0), sampled(0));
+        for step in 1..=6 {
+            let arrival = match step {
+                2..=5 => sampled(5) + Duration::from_millis(2),
+                _ => sampled(step) + Duration::from_millis(1),
+            };
+            recognizer.handle_event_at(&event(TouchPhase::Moved, step), arrival);
+        }
+        recognizer.handle_event_at(
+            &event(TouchPhase::Ended, 6),
+            sampled(6) + Duration::from_millis(2),
+        );
+
+        let momentum = recognizer.momentum.as_ref().expect("the release flings");
+        assert!(
+            (momentum.speed - 1000.).abs() < 10.,
+            "expected ≈1000 px/s, got {} px/s",
+            momentum.speed
+        );
+    }
+
+    #[test]
+    fn a_sample_stamped_before_the_newest_does_not_stop_a_fling() {
+        // A steady 1000 px/s pan whose last report repeats the newest
+        // position under an older timestamp. Taken at face value it would
+        // be the newest sample, and the release would look like it followed
+        // a pause.
+        let start = Instant::now();
+        let sampled = |step: u64| start + Duration::from_millis(16 * step);
+        let event = |phase, step: u64, timestamp| TouchEvent {
+            timestamp: Some(timestamp),
+            ..touch_event(TouchId(1), phase, 50., 400. - 16. * step as f32)
+        };
+        let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
+        recognizer.handle_event_at(&event(TouchPhase::Started, 0, sampled(0)), sampled(0));
+        for step in 1..=6 {
+            recognizer.handle_event_at(
+                &event(TouchPhase::Moved, step, sampled(step)),
+                sampled(step) + Duration::from_millis(1),
+            );
+        }
+        recognizer.handle_event_at(
+            &event(TouchPhase::Moved, 6, sampled(6) - Duration::from_millis(50)),
+            sampled(6) + Duration::from_millis(1),
+        );
+        recognizer.handle_event_at(
+            &event(TouchPhase::Ended, 6, sampled(6) + Duration::from_millis(1)),
+            sampled(6) + Duration::from_millis(2),
+        );
+
+        let momentum = recognizer.momentum.as_ref().expect("the release flings");
+        assert!(
+            (momentum.speed - 1000.).abs() < 10.,
+            "expected ≈1000 px/s, got {} px/s",
+            momentum.speed
+        );
+    }
+
+    #[test]
     fn samples_before_a_pause_do_not_contribute_velocity() {
         // Fast motion, then a hold longer than the stopped-finger gap, then
         // a slow nudge: only the motion after the pause describes the
@@ -2326,6 +2339,7 @@ mod tests {
             position: point(px(x), px(y)),
             predicted_position: None,
             force: None,
+            timestamp: None,
         }
     }
 }

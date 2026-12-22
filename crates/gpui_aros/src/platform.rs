@@ -11,10 +11,10 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use futures::channel::oneshot;
 use gpui::{
-    Action, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardItem, CursorStyle, DummyKeyboardMapper,
+    Action, ActivityGuard, AnyWindowHandle, ClipboardItem, CursorStyle,
     ForegroundExecutor, Keymap, Menu, MenuItem, OperatingSystem, PathPromptOptions, Platform,
     PlatformDisplay, PlatformInfo, PlatformTarget,
-    PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow, Task,
+    PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, Task,
     ThermalState, WindowAppearance, WindowParams,
 };
 
@@ -49,7 +49,6 @@ struct PlatformCallbacks {
 }
 
 pub struct ArosPlatform {
-    background_executor: BackgroundExecutor,
     foreground_executor: ForegroundExecutor,
     dispatcher: Arc<ArosDispatcher>,
     text_system: Arc<dyn PlatformTextSystem>,
@@ -79,7 +78,6 @@ impl ArosPlatform {
         unsafe { crate::glue::gpa_init_main() };
         set_process_cpus(std::env::var("GPUI_AROS_CPUS").ok().as_deref());
         let dispatcher = Arc::new(ArosDispatcher::new());
-        let background_executor = BackgroundExecutor::new(dispatcher.clone());
         let foreground_executor = ForegroundExecutor::new(dispatcher.clone());
         let text_system = text::new_text_system();
         // SAFETY: FFI; reads exec's VBlank frequency.
@@ -94,7 +92,6 @@ impl ArosPlatform {
         let display: Rc<dyn PlatformDisplay> = Rc::new(ArosDisplay::new(period));
 
         Self {
-            background_executor,
             foreground_executor,
             dispatcher,
             text_system,
@@ -191,10 +188,6 @@ impl Platform for ArosPlatform {
             os: OperatingSystem::Aros,
             target: PlatformTarget::Native,
         }
-    }
-
-    fn background_executor(&self) -> BackgroundExecutor {
-        self.background_executor.clone()
     }
 
     fn foreground_executor(&self) -> ForegroundExecutor {
@@ -490,7 +483,7 @@ impl Platform for ArosPlatform {
         self.callbacks.borrow_mut().reopen = Some(callback);
     }
 
-    fn set_menus(&self, menus: Vec<Menu>, keymap: &Keymap) {
+    fn install_menus(&self, menus: &[Menu], keymap: &Keymap) {
         self.menu_state.borrow_mut().rebuild(menus, keymap);
         // The strip is per window on Amiga: apply to every live window;
         // windows opened later pick the spec up in ArosWindow::open.
@@ -636,10 +629,6 @@ impl Platform for ArosPlatform {
 
     fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout> {
         Box::new(ArosKeyboardLayout)
-    }
-
-    fn keyboard_mapper(&self) -> Rc<dyn PlatformKeyboardMapper> {
-        Rc::new(DummyKeyboardMapper)
     }
 
     fn on_keyboard_layout_change(&self, callback: Box<dyn FnMut()>) {

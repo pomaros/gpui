@@ -18,7 +18,7 @@ compositor_pid=''
 cleanup() {
     local status=$?
     if [[ -n "$compositor_pid" ]]; then
-        if (( status != 0 )); then
+        if (( status != 0 )) && [[ -f "$XDG_RUNTIME_DIR/sway.log" ]]; then
             cat "$XDG_RUNTIME_DIR/sway.log" >&2
         fi
         kill "$compositor_pid" 2>/dev/null || true
@@ -31,8 +31,15 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
-if [[ "$1" == x11 ]]; then
+if [[ "$1" == x11 && "$OSTYPE" != freebsd* ]]; then
     xvfb-run -a -s '-screen 0 1024x768x24' timeout --kill-after=5s 45s "$smoke"
+    exit
+elif [[ "$1" == x11 ]]; then
+    # FreeBSD ships Xvfb without xvfb-run. -displayfd reports the display once it is ready.
+    coproc { exec Xvfb -displayfd 1 -screen 0 1024x768x24 -nolisten tcp; }
+    compositor_pid=$COPROC_PID
+    read -r -t 15 display <&"${COPROC[0]}"
+    DISPLAY=":$display" timeout --kill-after=5s 45s "$smoke"
     exit
 fi
 

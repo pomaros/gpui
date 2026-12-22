@@ -3,8 +3,10 @@ name: run_tests
 on:
   pull_request:
   merge_group:
+  # The merge queue tests the exact commit that lands on main, so pushes to main
+  # are not tested again. These branches don't go through the merge queue.
   push:
-    branches: [main, import/gpui, 'v[0-9]+.[0-9]+.x']
+    branches: [import/gpui, 'v[0-9]+.[0-9]+.x']
 
 permissions:
   contents: read
@@ -19,12 +21,50 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Classify the whole pull request or merge group. Pushes run everything.
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      native: ${{ steps.classify.outputs.native }}
+      native_linux: ${{ steps.classify.outputs.native_linux }}
+      native_macos: ${{ steps.classify.outputs.native_macos }}
+      native_windows: ${{ steps.classify.outputs.native_windows }}
+      miri: ${{ steps.classify.outputs.miri }}
+      deps: ${{ steps.classify.outputs.deps }}
+      scripts: ${{ steps.classify.outputs.scripts }}
+      platform: ${{ steps.classify.outputs.platform }}
+      linux: ${{ steps.classify.outputs.linux }}
+      windows: ${{ steps.classify.outputs.windows }}
+      web: ${{ steps.classify.outputs.web }}
+      test_crates: ${{ steps.classify.outputs.test_crates }}
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+          # A PR's base is its first parent. Allow room for several queued
+          # merges without fetching the repository's entire history.
+          fetch-depth: ${{ github.event_name == 'merge_group' && 12 || 2 }}
+      - name: Classify changed paths
+        id: classify
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          GROUP_BASE: ${{ github.event.merge_group.base_sha }}
+        run: |
+          if [[ "$EVENT" == pull_request ]]; then
+            git diff --name-only --no-renames -z HEAD^1 HEAD | .github/scripts/ci-changes.sh
+          elif [[ "$EVENT" == merge_group && -n "$GROUP_BASE" ]] && git cat-file -e "$GROUP_BASE^{commit}"; then
+            git diff --name-only --no-renames -z "$GROUP_BASE" HEAD | .github/scripts/ci-changes.sh
+          else
+            # A multi-PR group's base may be outside the shallow checkout.
+            .github/scripts/ci-changes.sh --all
+          fi | tee -a "$GITHUB_OUTPUT"
+
   style:
-    runs-on: namespace-profile-4x8-ubuntu-2204
+    runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
-      - uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411
-        with: { egress-policy: audit }
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with: { persist-credentials: false }
       - run: cargo fmt --all -- --check
@@ -33,66 +73,83 @@ jobs:
         with: { config: ./.config/typos.toml }
 
   native:
+    needs: changes
+    if: needs.changes.outputs.native == 'true'
     uses: ./.github/workflows/native.yml
+    with:
+      linux: ${{ needs.changes.outputs.native_linux == 'true' }}
+      macos: ${{ needs.changes.outputs.native_macos == 'true' }}
+      windows: ${{ needs.changes.outputs.native_windows == 'true' }}
+      test_crates: ${{ needs.changes.outputs.test_crates }}
     secrets:
-      R2_ACCOUNT_ID: ${{ vars.ENABLE_R2_SCCACHE == 'true' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/import/gpui') && secrets.R2_ACCOUNT_ID || '' }}
-      R2_ACCESS_KEY_ID: ${{ vars.ENABLE_R2_SCCACHE == 'true' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/import/gpui') && secrets.R2_ACCESS_KEY_ID || '' }}
-      R2_SECRET_ACCESS_KEY: ${{ vars.ENABLE_R2_SCCACHE == 'true' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/import/gpui') && secrets.R2_SECRET_ACCESS_KEY || '' }}
+      R2_ACCOUNT_ID: ${{ vars.ENABLE_R2_SCCACHE == 'true' && secrets.R2_ACCOUNT_ID || '' }}
+      R2_ACCESS_KEY_ID: ${{ vars.ENABLE_R2_SCCACHE == 'true' && secrets.R2_ACCESS_KEY_ID || '' }}
+      R2_SECRET_ACCESS_KEY: ${{ vars.ENABLE_R2_SCCACHE == 'true' && secrets.R2_SECRET_ACCESS_KEY || '' }}
 
   platform:
+    needs: changes
+    if: needs.changes.outputs.platform == 'true'
     uses: ./.github/workflows/platform.yml
+    with:
+      linux: ${{ needs.changes.outputs.linux == 'true' }}
+      windows: ${{ needs.changes.outputs.windows == 'true' }}
+      web: ${{ needs.changes.outputs.web == 'true' }}
     secrets:
-      R2_ACCOUNT_ID: ${{ vars.ENABLE_R2_SCCACHE == 'true' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/import/gpui') && secrets.R2_ACCOUNT_ID || '' }}
-      R2_ACCESS_KEY_ID: ${{ vars.ENABLE_R2_SCCACHE == 'true' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/import/gpui') && secrets.R2_ACCESS_KEY_ID || '' }}
-      R2_SECRET_ACCESS_KEY: ${{ vars.ENABLE_R2_SCCACHE == 'true' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/import/gpui') && secrets.R2_SECRET_ACCESS_KEY || '' }}
+      R2_ACCOUNT_ID: ${{ vars.ENABLE_R2_SCCACHE == 'true' && secrets.R2_ACCOUNT_ID || '' }}
+      R2_ACCESS_KEY_ID: ${{ vars.ENABLE_R2_SCCACHE == 'true' && secrets.R2_ACCESS_KEY_ID || '' }}
+      R2_SECRET_ACCESS_KEY: ${{ vars.ENABLE_R2_SCCACHE == 'true' && secrets.R2_SECRET_ACCESS_KEY || '' }}
 
   miri_scheduler:
-    runs-on: namespace-profile-4x8-ubuntu-2204
+    needs: changes
+    if: needs.changes.outputs.miri == 'true'
+    runs-on: ubuntu-22.04
     timeout-minutes: 60
     steps:
-      - uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411
-        with: { egress-policy: audit }
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with: { persist-credentials: false }
-      - uses: namespacelabs/nscloud-cache-action@a90bb5d4b27522ce881c6e98eebd7d7e6d1653f9
-        with: { cache: rust, path: '~/.rustup' }
       - run: rustup toolchain install nightly-2026-09-09 --profile minimal --component miri --component rust-src
       - run: cargo +nightly-2026-09-09 miri clean
-      - run: cargo +nightly-2026-09-09 miri test --locked -p scheduler
+      - run: cargo +nightly-2026-09-09 miri test --locked -p gpui_scheduler
 
   dependencies_and_licenses:
-    runs-on: namespace-profile-2x4-ubuntu-2404
+    needs: changes
+    if: needs.changes.outputs.deps == 'true'
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411
-        with: { egress-policy: audit }
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with: { persist-credentials: false }
       - uses: taiki-e/install-action@a6b2e2dcd845ddd7f509ce4f3ed3d922b80cc5d9
-        with: { tool: 'cargo-shear@1.14.1,cargo-about@0.8.2' }
+        with: { tool: 'cargo-shear@1.14.1,cargo-deny@0.19.9' }
       - run: cargo shear --locked --deny-warnings --check-test-targets
       - run: cargo update --locked --workspace
       - run: ./script/check-licenses
-      - run: cargo about generate --fail -c script/licenses/licenses.toml script/licenses/template.csv.hbs > "$RUNNER_TEMP/dependency-licenses.csv"
+      - run: cargo deny --locked check licenses --config script/licenses/deny.toml
       - if: github.event_name == 'pull_request'
         uses: actions/dependency-review-action@67d4f4bd7a9b17a0db54d2a7519187c65e339de8
         with: { license-check: false }
 
   api_docs:
-    runs-on: namespace-profile-16x32-ubuntu-2204
+    needs: changes
+    if: needs.changes.outputs.native_linux == 'true'
+    runs-on: ubuntu-22.04
     timeout-minutes: 60
     steps:
-      - uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411
-        with: { egress-policy: audit }
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with: { persist-credentials: false }
       - uses: ./.github/actions/linux-deps
       - uses: ./.github/actions/ci-setup
         with:
-          r2-account-id: ${{ vars.ENABLE_R2_SCCACHE == 'true' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/import/gpui') && secrets.R2_ACCOUNT_ID || '' }}
-          r2-access-key-id: ${{ vars.ENABLE_R2_SCCACHE == 'true' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/import/gpui') && secrets.R2_ACCESS_KEY_ID || '' }}
-          r2-secret-access-key: ${{ vars.ENABLE_R2_SCCACHE == 'true' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/import/gpui') && secrets.R2_SECRET_ACCESS_KEY || '' }}
+          r2-account-id: ${{ vars.ENABLE_R2_SCCACHE == 'true' && secrets.R2_ACCOUNT_ID || '' }}
+          r2-access-key-id: ${{ vars.ENABLE_R2_SCCACHE == 'true' && secrets.R2_ACCESS_KEY_ID || '' }}
+          r2-secret-access-key: ${{ vars.ENABLE_R2_SCCACHE == 'true' && secrets.R2_SECRET_ACCESS_KEY || '' }}
           bucket: ${{ vars.ENABLE_R2_SCCACHE == 'true' && vars.SCCACHE_BUCKET || '' }}
+      # The merge queue also checks the workspace without `test-support` here
+      # (see native.yml): `cargo doc` builds the same crates without
+      # dev-dependencies, so the check reuses them.
+      - name: Check the workspace without dev-dependencies
+        if: github.event_name != 'pull_request'
+        run: cargo check --locked --workspace
       - run: cargo doc --locked --workspace --no-deps
       - name: Confirm trusted candidate uses the approved R2 cache
         if: vars.ENABLE_R2_SCCACHE == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/import/gpui'
@@ -101,11 +158,11 @@ jobs:
           sccache --show-stats
 
   check_scripts:
-    runs-on: namespace-profile-8x16-ubuntu-2204
+    needs: changes
+    if: needs.changes.outputs.scripts == 'true'
+    runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
-      - uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411
-        with: { egress-policy: audit }
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with: { persist-credentials: false }
       - uses: taiki-e/install-action@a6b2e2dcd845ddd7f509ce4f3ed3d922b80cc5d9
@@ -131,10 +188,26 @@ jobs:
 
   tests_pass:
     if: always()
-    needs: [style, native, platform, miri_scheduler, dependencies_and_licenses, api_docs, check_scripts]
-    runs-on: namespace-profile-2x4-ubuntu-2404
+    needs: [changes, style, native, platform, miri_scheduler, dependencies_and_licenses, api_docs, check_scripts]
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Require every prerequisite to pass on this SHA
+      # A job may only be skipped when `changes` did not ask for it. Anything
+      # else that is skipped was held back by a failed or cancelled dependency.
+      - name: Require every requested job to pass on this SHA
         env: { RESULTS: '${{ toJSON(needs) }}' }
-        run: jq -e 'all(.[]; .result == "success")' <<< "$RESULTS"
+        run: |
+          jq 'map_values(.result)' <<< "$RESULTS"
+          jq -e '
+            .changes.outputs as $wanted
+            | def ran(job; flag):
+                .[job].result == (if $wanted[flag] == "true" then "success" else "skipped" end);
+            .changes.result == "success"
+            and .style.result == "success"
+            and ran("native"; "native")
+            and ran("api_docs"; "native_linux")
+            and ran("platform"; "platform")
+            and ran("miri_scheduler"; "miri")
+            and ran("dependencies_and_licenses"; "deps")
+            and ran("check_scripts"; "scripts")
+          ' <<< "$RESULTS" > /dev/null

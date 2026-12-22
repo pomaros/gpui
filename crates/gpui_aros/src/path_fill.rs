@@ -3,7 +3,7 @@
 //! GPUI hands a path to its renderer as tiles: rectangles of the window,
 //! each with a backdrop winding and the list of the monotone curves near it
 //! (`gpui::path_winding`). This module computes the coverage of one pixel of
-//! a tile, the same way the `fs_path_tile` fragment shader of `gpui_wgpu`
+//! a tile, the same way the `fs_path_tile` fragment shader of `gpui_renderer_wgpu`
 //! does, so the CPU renderer and the GPU renderer fill the same pixels.
 //!
 //! Pure Rust, no OS dependency: unit-tested on the host.

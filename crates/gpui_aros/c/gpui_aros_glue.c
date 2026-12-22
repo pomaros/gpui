@@ -894,14 +894,21 @@ int gpa_screen_size(int *out_w, int *out_h)
 /* Programmatic resize (PlatformWindow::resize / automation). Intuition
  * answers asynchronously with IDCMP_NEWSIZE, which drives the usual
  * renderer/GPUI resize path. */
-void gpa_set_size(void *handle, int inner_w, int inner_h)
+void gpa_set_box(void *handle, int left, int top, int inner_w, int inner_h)
 {
     GpaWindow *w = handle;
     if (!w || !w->win || inner_w < 1 || inner_h < 1)
         return;
-    ChangeWindowBox(w->win, w->win->LeftEdge, w->win->TopEdge,
+    ChangeWindowBox(w->win, left, top,
                     inner_w + w->win->BorderLeft + w->win->BorderRight,
                     inner_h + w->win->BorderTop + w->win->BorderBottom);
+}
+
+void gpa_set_size(void *handle, int inner_w, int inner_h)
+{
+    GpaWindow *w = handle;
+    if (w && w->win)
+        gpa_set_box(w, w->win->LeftEdge, w->win->TopEdge, inner_w, inner_h);
 }
 
 /* ---- Menus (gadtools NewMenu -> SetMenuStrip) --------------------------

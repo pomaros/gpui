@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyWindowHandle, Bounds, Capslock, DevicePixels, DispatchEventResult, FrameRequestSource,
+    AnyWindowHandle, Bounds, Capslock, DevicePixels, DispatchEventResult, DisplayId, FrameRequestSource,
     GpuSpecs, KeyDownEvent,
     KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal,
@@ -122,7 +122,9 @@ impl ArosWindow {
         active_window: Rc<Cell<Option<AnyWindowHandle>>>,
         frames: Rc<FrameScheduler>,
     ) -> anyhow::Result<Self> {
-        let bounds = params.bounds;
+        // The window opens at the restore size: a maximized or fullscreen
+        // state is not kept across sessions.
+        let bounds = params.window_bounds.get_bounds();
         let width = f32::from(bounds.size.width).max(1.0) as i32;
         let height = f32::from(bounds.size.height).max(1.0) as i32;
         let x = f32::from(bounds.origin.x) as i32;
@@ -420,7 +422,7 @@ impl ArosWindowInner {
 
     /// A menu item was picked: route the registered action through gpui's
     /// `on_app_menu_action` callback. The callback is taken out for the
-    /// call so a reentrant `set_menus` from the action can't double-borrow.
+    /// call so a reentrant `install_menus` from the action can't double-borrow.
     fn handle_menu_pick(&self, id: c_int) {
         if id < 0 {
             return;
@@ -790,6 +792,18 @@ impl PlatformWindow for ArosWindow {
         // SAFETY: valid handle. ChangeWindowBox is asynchronous; the
         // NEWSIZE event drives the renderer/GPUI resize path.
         unsafe { glue::gpa_set_size(handle, w, h) };
+    }
+
+    /// [`Self::bounds`] is the position of the Intuition window with the size
+    /// of its interior, and so is `bounds` here.
+    fn set_bounds(&mut self, bounds: Bounds<Pixels>, _display_id: Option<DisplayId>) {
+        let handle = self.inner.state.borrow().handle;
+        let x = f32::from(bounds.origin.x) as c_int;
+        let y = f32::from(bounds.origin.y) as c_int;
+        let w = f32::from(bounds.size.width).max(1.0) as c_int;
+        let h = f32::from(bounds.size.height).max(1.0) as c_int;
+        // SAFETY: valid handle; asynchronous like `resize`.
+        unsafe { glue::gpa_set_box(handle, x, y, w, h) };
     }
 
     fn scale_factor(&self) -> f32 {

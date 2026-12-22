@@ -28,8 +28,8 @@ use crate::{
     AnyWindowHandle, App, AppCell, AppContext, AsyncApp, BackgroundExecutor, BorrowAppContext,
     Bounds, ClipboardItem, Context, Entity, ForegroundExecutor, Global, InputEvent, Keystroke,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Platform,
-    PlatformTextSystem, Point, Render, Size, Task, TestDispatcher, TestPlatform, TextSystem,
-    Window, WindowBounds, WindowHandle, WindowOptions, app::GpuiMode,
+    PlatformTextSystem, Point, Render, Size, Task, TestDispatcher, TextSystem, Window,
+    WindowBounds, WindowHandle, WindowOptions, app::GpuiMode, platform::TestPlatform,
 };
 use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
 
@@ -77,16 +77,11 @@ impl TestApp {
         asset_source: Arc<dyn crate::AssetSource>,
     ) -> Self {
         let dispatcher = TestDispatcher::new(seed);
-        let arc_dispatcher = Arc::new(dispatcher.clone());
-        let background_executor = BackgroundExecutor::new(arc_dispatcher.clone());
-        let foreground_executor = ForegroundExecutor::new(arc_dispatcher);
+        let foreground_executor = ForegroundExecutor::new(Arc::new(dispatcher.clone()));
+        let background_executor = foreground_executor.background_executor();
         let platform = match platform_text_system.clone() {
-            Some(ts) => TestPlatform::with_text_system(
-                background_executor.clone(),
-                foreground_executor.clone(),
-                ts,
-            ),
-            None => TestPlatform::new(background_executor.clone(), foreground_executor.clone()),
+            Some(ts) => TestPlatform::with_text_system(foreground_executor.clone(), ts),
+            None => TestPlatform::new(foreground_executor.clone()),
         };
         let http_client = http_client::FakeHttpClient::with_404_response();
         let text_system = Arc::new(TextSystem::new(

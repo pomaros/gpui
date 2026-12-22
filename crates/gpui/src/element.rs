@@ -34,9 +34,9 @@
 #[cfg(any(feature = "inspector", debug_assertions))]
 use crate::InspectorElementPath;
 use crate::{
-    A11ySubtreeBuilder, App, ArenaBox, AvailableSpace, Bounds, Context, DispatchNodeId, ElementId,
-    FocusHandle, InspectorElementId, LayoutId, Pixels, Point, Size, Style, Window,
-    util::FluentBuilder, window::with_element_arena,
+    A11ySubtreeBuilder, App, AvailableSpace, Bounds, Context, ElementId, FocusHandle,
+    InspectorElementId, LayoutId, Pixels, Point, Size, Style, Window, arena::ArenaBox,
+    key_dispatch::DispatchNodeId, util::FluentBuilder, window::with_element_arena,
 };
 use gpui_util::collections::FxHasher;
 use std::{
@@ -110,7 +110,7 @@ pub trait Element: 'static + Sized {
     ///
     /// Note: inclusion in accessibility tree requires non-`None` [`id`][Element::id].
     ///
-    /// See the [accessibility guide](crate::_accessibility) for an overview.
+    /// See the [accessibility guide](https://gpui.rs/docs/app/accessibility/) for an overview.
     fn a11y_role(&self) -> Option<accesskit::Role> {
         None
     }
@@ -118,7 +118,7 @@ pub trait Element: 'static + Sized {
     /// Write accessibility properties to the given node.
     /// Called only when `a11y_role()` returns `Some`.
     ///
-    /// See the [accessibility guide](crate::_accessibility) for an overview.
+    /// See the [accessibility guide](https://gpui.rs/docs/app/accessibility/) for an overview.
     fn write_a11y_info(&self, _node: &mut accesskit::Node) {}
 
     /// Add synthetic child nodes to an [`Element`] that has an
@@ -128,7 +128,7 @@ pub trait Element: 'static + Sized {
     /// correspond to any GPUI element. For example, a custom text field element
     /// may want to inject synthetic child nodes for the text content.
     ///
-    /// See [Synthetic children](crate::_accessibility#synthetic-children) in
+    /// See [Synthetic children](https://gpui.rs/docs/app/accessibility/#synthetic-children) in
     /// the accessibility guide for more detail.
     fn a11y_synthetic_children(
         &mut self,
@@ -286,7 +286,8 @@ impl std::ops::Deref for GlobalElementId {
 
 impl PartialEq for GlobalElementId {
     fn eq(&self, other: &Self) -> bool {
-        self.hash == other.hash && (Arc::ptr_eq(&self.ids, &other.ids) || self.ids == other.ids)
+        let Self { ids, hash } = self;
+        *hash == other.hash && (Arc::ptr_eq(ids, &other.ids) || *ids == other.ids)
     }
 }
 
@@ -294,7 +295,8 @@ impl Eq for GlobalElementId {}
 
 impl std::hash::Hash for GlobalElementId {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        state.write_u64(self.hash.0);
+        let Self { ids: _, hash } = self;
+        state.write_u64(hash.0);
     }
 }
 
@@ -414,7 +416,10 @@ impl<E: Element> Drawable<E> {
                 };
                 layout_id
             }
-            _ => panic!("must call request_layout only once"),
+            ElementDrawPhase::RequestLayout { .. }
+            | ElementDrawPhase::LayoutComputed { .. }
+            | ElementDrawPhase::Prepaint { .. }
+            | ElementDrawPhase::Painted => panic!("must call request_layout only once"),
         }
     }
 
@@ -453,8 +458,7 @@ impl<E: Element> Drawable<E> {
                                 y1: ((bounds.origin.y.0 + bounds.size.height.0) * scale) as f64,
                             });
                             self.element.write_a11y_info(&mut node);
-                            window.a11y.node_bounds.insert(node_id, bounds);
-                            pushed_a11y_node = window.a11y.nodes.push(node_id, node);
+                            pushed_a11y_node = window.a11y.push_node(node_id, node, bounds);
                             #[cfg(debug_assertions)]
                             if pushed_a11y_node {
                                 let view = window
@@ -477,16 +481,16 @@ impl<E: Element> Drawable<E> {
                     }
                 }
 
-                let node_id = window.next_frame.dispatch_tree.push_node();
-                let mut prepaint = self.element.prepaint(
-                    global_id.as_ref(),
-                    inspector_id.as_ref(),
-                    bounds,
-                    &mut request_layout,
-                    window,
-                    cx,
-                );
-                window.next_frame.dispatch_tree.pop_node();
+                let (node_id, mut prepaint) = window.prepaint_dispatch_node(|window| {
+                    self.element.prepaint(
+                        global_id.as_ref(),
+                        inspector_id.as_ref(),
+                        bounds,
+                        &mut request_layout,
+                        window,
+                        cx,
+                    )
+                });
 
                 if pushed_a11y_node {
                     if let Some(global_id) = global_id.as_ref() {
@@ -527,7 +531,9 @@ impl<E: Element> Drawable<E> {
                     prepaint,
                 };
             }
-            _ => panic!("must call request_layout before prepaint"),
+            ElementDrawPhase::Start
+            | ElementDrawPhase::Prepaint { .. }
+            | ElementDrawPhase::Painted => panic!("must call request_layout before prepaint"),
         }
     }
 
@@ -551,16 +557,17 @@ impl<E: Element> Drawable<E> {
                     debug_assert_eq!(&**global_id.as_ref().unwrap(), &*window.element_id_stack);
                 }
 
-                window.next_frame.dispatch_tree.set_active_node(node_id);
-                self.element.paint(
-                    global_id.as_ref(),
-                    inspector_id.as_ref(),
-                    bounds,
-                    &mut request_layout,
-                    &mut prepaint,
-                    window,
-                    cx,
-                );
+                window.paint_dispatch_node(node_id, |window| {
+                    self.element.paint(
+                        global_id.as_ref(),
+                        inspector_id.as_ref(),
+                        bounds,
+                        &mut request_layout,
+                        &mut prepaint,
+                        window,
+                        cx,
+                    );
+                });
 
                 if global_id.is_some() {
                     window.element_id_stack.pop();
@@ -569,7 +576,10 @@ impl<E: Element> Drawable<E> {
                 self.phase = ElementDrawPhase::Painted;
                 (request_layout, prepaint)
             }
-            _ => panic!("must call prepaint before paint"),
+            ElementDrawPhase::Start
+            | ElementDrawPhase::RequestLayout { .. }
+            | ElementDrawPhase::LayoutComputed { .. }
+            | ElementDrawPhase::Painted => panic!("must call prepaint before paint"),
         }
     }
 
@@ -619,7 +629,9 @@ impl<E: Element> Drawable<E> {
                 };
                 layout_id
             }
-            _ => panic!("cannot measure after painting"),
+            ElementDrawPhase::Start
+            | ElementDrawPhase::Prepaint { .. }
+            | ElementDrawPhase::Painted => panic!("cannot measure after painting"),
         };
 
         window.layout_bounds(layout_id).size
@@ -694,15 +706,7 @@ impl AnyElement {
     /// Prepares the element to be painted by storing its bounds, giving it a chance to draw hitboxes and
     /// request autoscroll before the final paint pass is confirmed.
     pub fn prepaint(&mut self, window: &mut Window, cx: &mut App) -> Option<FocusHandle> {
-        let focus_assigned = window.next_frame.focus.is_some();
-
-        self.0.prepaint(window, cx);
-
-        if !focus_assigned && let Some(focus_id) = window.next_frame.focus {
-            return FocusHandle::for_id(focus_id, &cx.focus_handles);
-        }
-
-        None
+        window.prepaint_and_find_focus(cx, |window, cx| self.0.prepaint(window, cx))
     }
 
     /// Paints the element stored in this `AnyElement`.

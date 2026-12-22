@@ -1,6 +1,6 @@
 //! CPU sprite atlas: etagere shelf packing over `Vec<u8>` textures.
 //!
-//! Ported from `gpui_wgpu::wgpu_atlas` but backed by plain CPU byte buffers
+//! Ported from `gpui_renderer_wgpu::wgpu_atlas` but backed by plain CPU byte buffers
 //! (Monochrome = 1 byte/px alpha coverage, Polychrome/Subpixel = 4 byte/px
 //! RGBA) so the tiny-skia renderer can sample tiles directly.
 

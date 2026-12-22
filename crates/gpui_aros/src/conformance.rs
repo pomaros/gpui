@@ -412,3 +412,70 @@ fn latin1_decodes_and_stops_at_nul() {
     // 0xE9 = é in ISO-8859-1: maps 1:1 onto the Unicode scalar.
     assert_eq!(latin1_to_string(&[0xE9, 0]).as_deref(), Some("é"));
 }
+
+// ---- GPUI's platform traits ------------------------------------------------
+//
+// A GPUI update can add a method with a default body or rename one. The
+// compiler accepts a backend that misses the new method, and the feature
+// behind it is silently gone, so these tests read the trait definitions.
+
+const PLATFORM_TRAITS: &str = include_str!("../../gpui/src/platform.rs");
+
+/// The body of a top-level item, up to its closing brace in column 0.
+fn item<'a>(source: &'a str, header: &str) -> &'a str {
+    let start = source.find(header).unwrap_or_else(|| panic!("{header} not found"));
+    let body = &source[start..];
+    &body[..body.find("\n}").expect("unterminated item")]
+}
+
+/// The methods declared directly in an item, with whether each is deprecated.
+fn methods(body: &str) -> Vec<(&str, bool)> {
+    let mut found = Vec::new();
+    let mut deprecated = false;
+    for line in body.lines() {
+        if line.starts_with("    #[deprecated") {
+            deprecated = true;
+        } else if let Some(rest) = line.strip_prefix("    fn ") {
+            let end = rest.find(['(', '<']).expect("method without arguments");
+            found.push((&rest[..end], std::mem::take(&mut deprecated)));
+        }
+    }
+    found
+}
+
+#[test]
+fn text_system_proxy_forwards_every_method() {
+    let declared = methods(item(PLATFORM_TRAITS, "pub trait PlatformTextSystem"));
+    assert!(declared.len() > 10, "the trait was not read: {declared:?}");
+    let forwarded = methods(item(
+        include_str!("text_stats.rs"),
+        "impl PlatformTextSystem for TimedTextSystem",
+    ));
+    let missing: Vec<_> = declared
+        .iter()
+        .map(|(name, _)| name)
+        .filter(|name| !forwarded.iter().any(|(known, _)| known == *name))
+        .collect();
+    assert!(missing.is_empty(), "TimedTextSystem does not forward {missing:?}");
+}
+
+#[test]
+fn no_deprecated_platform_method_is_implemented() {
+    let deprecated: Vec<_> = methods(item(PLATFORM_TRAITS, "pub trait Platform:"))
+        .into_iter()
+        .filter_map(|(name, deprecated)| deprecated.then_some(name))
+        .collect();
+    let implemented = methods(item(
+        include_str!("platform.rs"),
+        "impl Platform for ArosPlatform",
+    ));
+    let stale: Vec<_> = implemented
+        .iter()
+        .map(|(name, _)| name)
+        .filter(|name| deprecated.contains(name))
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "GPUI no longer calls {stale:?}; implement what replaced them"
+    );
+}

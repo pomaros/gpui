@@ -1,6 +1,6 @@
 //! Native Intuition menus for gpui's application menu bar.
 //!
-//! gpui's `Platform::set_menus` hands over a menu tree + the keymap; the mac
+//! gpui's `Platform::install_menus` hands over a menu tree + the keymap; the mac
 //! backend turns that into the NSApp menu bar. The Amiga way is a menu strip
 //! *per window* (right mouse button over the title bar), so the platform
 //! flattens the tree once into [`MenuState::spec`], applies it to every live
@@ -84,14 +84,13 @@ fn commkey_for(action: &dyn Action, keymap: &Keymap) -> Option<CString> {
 impl MenuState {
     /// Flatten gpui's menu tree into the level/id list the C glue consumes,
     /// replacing the previous registry.
-    pub fn rebuild(&mut self, menus: Vec<Menu>, keymap: &Keymap) {
+    pub fn rebuild(&mut self, menus: &[Menu], keymap: &Keymap) {
         self.actions.clear();
         self.spec.clear();
 
         for menu in menus {
-            let disabled = menu.disabled;
-            self.push_title(&menu.name, disabled);
-            self.push_items(menu.items, 1, keymap);
+            self.push_title(&menu.name, menu.disabled);
+            self.push_items(&menu.items, 1, keymap);
         }
     }
 
@@ -106,7 +105,7 @@ impl MenuState {
         });
     }
 
-    fn push_items(&mut self, items: Vec<MenuItem>, level: i32, keymap: &Keymap) {
+    fn push_items(&mut self, items: &[MenuItem], level: i32, keymap: &Keymap) {
         for item in items {
             match item {
                 MenuItem::Separator => {
@@ -133,14 +132,14 @@ impl MenuState {
                 } => {
                     let id = self.actions.len() as i32;
                     let commkey = commkey_for(action.as_ref(), keymap);
-                    self.actions.push(action);
+                    self.actions.push(action.boxed_clone());
                     self.spec.push(FlatMenuItem {
                         level,
                         id,
-                        label: latin1_cstring(&name),
+                        label: latin1_cstring(name),
                         commkey,
-                        disabled,
-                        checked,
+                        disabled: *disabled,
+                        checked: *checked,
                     });
                 }
                 MenuItem::Submenu(submenu) => {
@@ -156,7 +155,7 @@ impl MenuState {
                         disabled: submenu.disabled,
                         checked: false,
                     });
-                    self.push_items(submenu.items, 2, keymap);
+                    self.push_items(&submenu.items, 2, keymap);
                 }
                 // No OS-populated menus (Services...) on AROS.
                 MenuItem::SystemMenu(_) => {}

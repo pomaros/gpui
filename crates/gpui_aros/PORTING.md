@@ -34,6 +34,8 @@ this suite is that test set, started 2026-07-04.
 | Layout-aware printables (French `a` on physical Q) + capslock-proof binding identity | `printable_keys_come_from_the_keymap_lowercased` |
 | Amiga/Command → `platform`, `secondary-` stays Ctrl off-macOS | `qualifier_bits_map_to_gpui_modifiers` |
 | FTXT / keymap bytes are ISO-8859-1, NUL-terminated | `latin1_decodes_and_stops_at_nul` |
+| A GPUI update adds a trait method with a default body: the text proxy compiles without it and the feature is gone | `text_system_proxy_forwards_every_method` |
+| A GPUI update replaces a `Platform` method and leaves the old one deprecated: our override compiles and is never called (`set_menus` → `install_menus` in 0.3) | `no_deprecated_platform_method_is_implemented` |
 
 ## On-device checklist (not host-testable)
 

@@ -19,6 +19,9 @@ benchmarks' own Criterion settings (including inspector's five-second
 measurement). --repetitions controls independent runs, not random seeds. Use
 --seed to compare another fixed tree.
 
+Before building, it runs the bench_metrics tests that read this machine's
+counters, which CI skips.
+
 Foreground retired instructions are primary. Linux needs perf access
 (CAP_PERFMON or perf_event_paranoid <= 2); macOS needs Apple Silicon. Frames run
 the production pipeline through the platform's headless GPU renderer, so they
@@ -270,6 +273,13 @@ def main():
     environment = dict(os.environ, BENCH_MEASUREMENT="foreground-instructions",
                        SEED=str(args.seed), ITERATIONS="1")
     environment["PATH"] = str(Path.home() / ".cargo/bin") + os.pathsep + environment["PATH"]
+    # CI skips the tests that read this machine's counters, since shared runners
+    # make them flaky; check here that the counters behave before trusting them.
+    print("Checking this machine's measurement counters...", flush=True)
+    run(["cargo", "test", "--locked", "-p", "gpui_bench_metrics", "--lib", "--",
+         "--include-ignored"],
+        cwd=root, environment=environment, log=output / "bench-metrics-tests.log",
+        timeout=args.timeout)
     revisions = []
     for revision in [args.baseline, args.candidate]:
         print(f"Building {revision} (once)...", flush=True)

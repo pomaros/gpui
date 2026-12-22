@@ -62,30 +62,12 @@ print(runtime["identifier"], device_type["identifier"])
 PY
 read -r runtime device_type < "$scratch/selection"
 
-bash crates/gpui_ios/examples/ios/build-simulator.sh --locked
+bash crates/gpui_platform_ios/examples/ios/build-simulator.sh --locked
 app="$target_dir/gpui-ios-example/GPUIIosExample.app"
 bundle_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")"
 app_executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Info.plist")"
 export IPHONEOS_DEPLOYMENT_TARGET
 IPHONEOS_DEPLOYMENT_TARGET="$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$app/Info.plist")"
-cargo test --locked -p gpui_ios --test text_input --target "$target" --no-run \
-    --message-format=json-render-diagnostics > "$scratch/cargo.json"
-harness="$(python3 - "$scratch/cargo.json" <<'PY'
-import json
-import os
-import sys
-
-with open(sys.argv[1]) as source:
-    executables = [
-        event["executable"] for event in map(json.loads, source)
-        if event.get("reason") == "compiler-artifact" and event.get("executable")
-        and event["target"]["name"] == "text_input" and event["target"]["kind"] == ["test"]
-    ]
-if len(executables) != 1 or not os.path.isfile(executables[0]):
-    sys.exit("Expected one text_input test executable in Cargo's build output")
-print(os.path.abspath(executables[0]))
-PY
-)"
 
 device="$(xcrun simctl create "${scratch##*/}" "$device_type" "$runtime")"
 xcrun simctl boot "$device"
@@ -107,5 +89,7 @@ ps -ww -p "$pid" -o stat= -o comm= | awk -v executable="$app_executable" '
 '
 xcrun simctl io "$device" screenshot "$diagnostics/example.png" || echo 'Could not capture screenshot' >&2
 
-xcrun simctl spawn "$device" "$harness" | tee "$diagnostics/text-input.log"
-grep -Fxq 'UIKit text input native protocol smoke test passed' "$diagnostics/text-input.log"
+export CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUNNER="xcrun simctl spawn $device"
+cargo test --locked -p gpui_platform_ios --target "$target" --lib --test text_input \
+    --no-fail-fast | tee "$diagnostics/tests.log"
+grep -Fxq 'UIKit text input native protocol smoke test passed' "$diagnostics/tests.log"

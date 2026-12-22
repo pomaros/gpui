@@ -2,7 +2,7 @@ name: Configure Rust CI
 description: Apply the CI-only Cargo settings and configure the build caches
 inputs:
   r2-account-id:
-    description: R2 account for trusted cache writers
+    description: R2 account for the sccache bucket (empty on fork pull requests)
     required: false
   r2-access-key-id:
     description: R2 access key ID
@@ -16,11 +16,31 @@ inputs:
 runs:
   using: composite
   steps:
-    - if: runner.os != 'Windows'
-      uses: namespacelabs/nscloud-cache-action@a90bb5d4b27522ce881c6e98eebd7d7e6d1653f9
+    # Caches saved by pull requests and the merge queue are only visible to
+    # their own branch, so only the daily workflow on main saves the registry,
+    # and every other run restores it. Rustup installs the pinned toolchain
+    # from rust-toolchain.toml on first use, which is about as fast as
+    # restoring it from a cache.
+    - name: Cache the Cargo registry
+      if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        cache: rust
-        path: ~/.rustup
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+        key: cargo-registry-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+        restore-keys: cargo-registry-${{ runner.os }}-
+    - name: Restore the Cargo registry
+      if: github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+        key: cargo-registry-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+        restore-keys: cargo-registry-${{ runner.os }}-
     - name: Apply CI Cargo settings to the clean checkout
       shell: bash
       run: cat .cargo/ci-config.toml >> .cargo/config.toml
@@ -37,7 +57,7 @@ runs:
           echo '::warning::R2 cache not provisioned. Continuing uncached; this run cannot qualify remote caching.'
         fi
     - name: Configure sccache (Unix)
-      if: runner.os != 'Windows' && github.event_name == 'push' && github.repository == 'zed-industries/gpui' && inputs.bucket != '' && inputs.r2-account-id != '' && inputs.r2-access-key-id != '' && inputs.r2-secret-access-key != ''
+      if: runner.os != 'Windows' && github.repository == 'zed-industries/gpui' && inputs.bucket != '' && inputs.r2-account-id != '' && inputs.r2-access-key-id != '' && inputs.r2-secret-access-key != ''
       shell: bash
       env:
         R2_ACCOUNT_ID: ${{ inputs.r2-account-id }}
@@ -46,7 +66,7 @@ runs:
         SCCACHE_BUCKET: ${{ inputs.bucket }}
       run: ./script/setup-sccache
     - name: Configure sccache (Windows)
-      if: runner.os == 'Windows' && github.event_name == 'push' && github.repository == 'zed-industries/gpui' && inputs.bucket != '' && inputs.r2-account-id != '' && inputs.r2-access-key-id != '' && inputs.r2-secret-access-key != ''
+      if: runner.os == 'Windows' && github.repository == 'zed-industries/gpui' && inputs.bucket != '' && inputs.r2-account-id != '' && inputs.r2-access-key-id != '' && inputs.r2-secret-access-key != ''
       shell: pwsh
       env:
         R2_ACCOUNT_ID: ${{ inputs.r2-account-id }}

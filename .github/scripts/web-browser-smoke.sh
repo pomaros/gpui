@@ -4,11 +4,10 @@ set -euo pipefail
 workspace="$(pwd -P)"
 diagnostics="$workspace/target/ci-web"
 mkdir -p "$diagnostics"
-cd "$workspace/crates/gpui_web/examples/hello_web"
+"$workspace/script/sync-lockfile" "$workspace/crates/gpui_platform_web/examples/hello_web"
+cd "$workspace/crates/gpui_platform_web/examples/hello_web"
 : "${CHROME_BINARY:?Set CHROME_BINARY to the Chromium executable path}"
 export CHROME_BINARY
-export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
-export RAYON_NUM_THREADS="${RAYON_NUM_THREADS:-2}"
 export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_INCREMENTAL=false
 
 # The HTTP test needs the nonblocking event-listener backend on the browser main thread.
@@ -18,9 +17,13 @@ if grep -F 'event-listener feature "std"' "$diagnostics/wasm-features.txt"; then
     exit 1
 fi
 
-# Check all gallery bins with its atomic/shared-memory configuration, but only
-# link and run wasm-bindgen for the four bins exercised by the browser tests.
-cargo check --locked --target wasm32-unknown-unknown --bins
+# Build all gallery bins with its atomic/shared-memory configuration. Trunk
+# reuses these artifacts, and only runs wasm-bindgen for the four bins
+# exercised by the browser tests.
+# Cargo freshness is separate from sccache hits on rebuilt artifacts.
+cargo build --locked --target wasm32-unknown-unknown --bins --message-format=json-render-diagnostics |
+    jq -rs '[.[] | select(.reason == "compiler-artifact")] |
+        "Gallery Cargo artifacts: \(map(select(.fresh)) | length) fresh, \(map(select(.fresh | not)) | length) rebuilt"'
 
 scratch="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/gpui-web-smoke.XXXXXXXX")"
 index="$(mktemp "$PWD/.smoke-index.XXXXXXXX")"
@@ -31,6 +34,12 @@ cleanup() {
         kill "$trunk_pid" 2>/dev/null || true
         wait "$trunk_pid" 2>/dev/null || true
     fi
+    for file in "$scratch"/test_*/{chrome.log,input.png}; do
+        if [[ -f "$file" ]]; then
+            fixture=$(basename "$(dirname "$file")")
+            cp "$file" "$diagnostics/$fixture-${file##*/}"
+        fi
+    done
     rm -rf "$scratch"
     rm -f "$index"
     return "$status"
@@ -88,5 +97,5 @@ if (( attempt == 900 )); then
 fi
 
 for test in test_queue.mjs test_http_client.mjs test_canvas_fallback.mjs; do
-    timeout 180s node "$test" "$origin"
+    GPUI_BROWSER_OUTPUT="$scratch/${test%.mjs}" timeout 180s node "$test" "$origin"
 done

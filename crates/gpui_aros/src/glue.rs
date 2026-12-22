@@ -148,6 +148,15 @@ unsafe extern "C" {
     /// asynchronously with a NEWSIZE event.
     pub(crate) fn gpa_set_size(handle: *mut c_void, inner_w: c_int, inner_h: c_int);
 
+    /// The same with a new position of the window's top left corner.
+    pub(crate) fn gpa_set_box(
+        handle: *mut c_void,
+        left: c_int,
+        top: c_int,
+        inner_w: c_int,
+        inner_h: c_int,
+    );
+
     /// Replace the window's menu strip with the flattened spec (gadtools
     /// NewMenu built + laid out natively). Empty count clears the strip.
     pub(crate) fn gpa_set_menus(

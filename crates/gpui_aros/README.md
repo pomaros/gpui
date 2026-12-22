@@ -92,7 +92,7 @@ host: `cargo test -p gpui_aros` runs the conformance suite described in
   `platform` modifier, so `secondary-` bindings are Ctrl. Right-click reaches
   the application only while it asks for it (`gpa_set_rmb_trap`), otherwise
   Intuition's menu strip owns the button.
-- **Menus, requesters, pointers, clipboard.** `set_menus` builds a GadTools
+- **Menus, requesters, pointers, clipboard.** `install_menus` builds a GadTools
   strip; `prompt_for_paths` and `prompt_for_new_path` open an ASL requester
   on dedicated, owned requester threads; `set_cursor_style` installs an Intuition
   pointer object; clipboard text is IFF FTXT in ISO-8859-1 on unit 0. Window

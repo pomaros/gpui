@@ -11,7 +11,7 @@ pub(crate) enum WindowRenderer {
     Cpu(CpuRenderer),
     #[cfg(feature = "native-gpu")]
     Gpu {
-        renderer: gpui_wgpu::WgpuRenderer,
+        renderer: gpui_renderer_wgpu::WgpuRenderer,
         first_frame_submitted: bool,
     },
 }
@@ -25,10 +25,10 @@ impl WindowRenderer {
             let native = std::ptr::NonNull::new(native)
                 .ok_or_else(|| anyhow::anyhow!("Intuition window is unavailable"))?;
             let window = NativeWindowHandle(native);
-            let mut renderer = gpui_wgpu::WgpuRenderer::new(
+            let mut renderer = gpui_renderer_wgpu::WgpuRenderer::new(
                 Default::default(),
                 &window,
-                gpui_wgpu::WgpuSurfaceConfig {
+                gpui_renderer_wgpu::WgpuSurfaceConfig {
                     size,
                     transparent: false,
                     preferred_present_mode: None,
@@ -46,7 +46,7 @@ impl WindowRenderer {
             }
             if crate::timeline::enabled() {
                 use crate::timeline::{Stage, mark};
-                use gpui_wgpu::FrameStage;
+                use gpui_renderer_wgpu::FrameStage;
                 renderer.set_frame_observer(Some(std::sync::Arc::new(|stage: FrameStage, frame: u64| {
                     let stage = match stage {
                         FrameStage::Acquired => Stage::Acquired,

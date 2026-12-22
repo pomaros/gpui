@@ -43,7 +43,7 @@ where
     EmitterKey: 'static + Ord + Clone + Debug,
     Callback: 'static,
 {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self(Rc::new(RefCell::new(SubscriberSetState {
             subscribers: Default::default(),
             next_subscriber_id: 0,
@@ -51,7 +51,7 @@ where
     }
 
     /// Inserts an immediately active subscription for the given emitter.
-    pub fn insert(&self, emitter_key: EmitterKey, callback: Callback) -> Subscription {
+    pub(crate) fn insert(&self, emitter_key: EmitterKey, callback: Callback) -> Subscription {
         let (subscription, activate) = self.insert_pending(emitter_key, callback);
         activate();
         subscription
@@ -60,7 +60,7 @@ where
     /// Inserts a pending subscription and returns its handle and activation function.
     ///
     /// Pending callbacks are skipped by `retain` and excluded from `remove` until activated.
-    pub fn insert_pending(
+    pub(crate) fn insert_pending(
         &self,
         emitter_key: EmitterKey,
         callback: Callback,
@@ -91,10 +91,12 @@ where
                         return;
                     };
 
-                    subscribers.remove(&subscriber_id);
+                    let removed = subscribers.remove(&subscriber_id);
                     if subscribers.is_empty() {
                         lock.subscribers.remove(&emitter_key);
                     }
+                    drop(lock);
+                    drop(removed);
                 }
             })),
         };
@@ -105,7 +107,7 @@ where
         })
     }
 
-    pub fn remove(
+    pub(crate) fn remove(
         &self,
         emitter: &EmitterKey,
     ) -> impl IntoIterator<Item = Callback> + use<EmitterKey, Callback> {
@@ -125,7 +127,7 @@ where
 
     /// Call the given callback for each subscriber to the given emitter.
     /// If the callback returns false, the subscriber is removed.
-    pub fn retain<F>(&self, emitter: &EmitterKey, mut f: F)
+    pub(crate) fn retain<F>(&self, emitter: &EmitterKey, mut f: F)
     where
         F: FnMut(&mut Callback) -> bool,
     {
@@ -140,7 +142,7 @@ where
             return;
         };
 
-        subscribers.retain(|_, subscriber| subscriber.retain(&mut f));
+        let _cancelled = Subscriber::retain_batch(&mut subscribers, &mut f);
         let mut lock = self.0.borrow_mut();
 
         if subscribers.is_empty() {
@@ -174,7 +176,7 @@ impl<Callback> Clone for SingleSubscriberSet<Callback> {
 }
 
 impl<Callback: 'static> SingleSubscriberSet<Callback> {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self(Rc::new(RefCell::new(SingleSubscriberSetState {
             subscribers: BTreeMap::new(),
             next_subscriber_id: 0,
@@ -182,7 +184,7 @@ impl<Callback: 'static> SingleSubscriberSet<Callback> {
     }
 
     /// Inserts an immediately active subscription.
-    pub fn insert(&self, callback: Callback) -> Subscription {
+    pub(crate) fn insert(&self, callback: Callback) -> Subscription {
         let (subscription, activate) = self.insert_pending(callback);
         activate();
         subscription
@@ -191,7 +193,7 @@ impl<Callback: 'static> SingleSubscriberSet<Callback> {
     /// Inserts a pending subscription and returns its handle and activation function.
     ///
     /// Pending callbacks are skipped by `retain` and excluded from `remove` until activated.
-    pub fn insert_pending(
+    pub(crate) fn insert_pending(
         &self,
         callback: Callback,
     ) -> (Subscription, impl FnOnce() + use<Callback>) {
@@ -212,7 +214,8 @@ impl<Callback: 'static> SingleSubscriberSet<Callback> {
                 let state = state.clone();
                 move || {
                     state.set(SubscriberState::Dropped);
-                    this.borrow_mut().subscribers.remove(&subscriber_id);
+                    let removed = this.borrow_mut().subscribers.remove(&subscriber_id);
+                    drop(removed);
                 }
             })),
         };
@@ -224,7 +227,7 @@ impl<Callback: 'static> SingleSubscriberSet<Callback> {
     }
 
     /// Removes all subscriptions and returns the active callbacks in registration order.
-    pub fn remove(&self) -> impl IntoIterator<Item = Callback> + use<Callback> {
+    pub(crate) fn remove(&self) -> impl IntoIterator<Item = Callback> + use<Callback> {
         let subscribers = mem::take(&mut self.0.borrow_mut().subscribers);
         subscribers.into_values().filter_map(|subscriber| {
             if subscriber.state.get() == SubscriberState::Active {
@@ -236,14 +239,29 @@ impl<Callback: 'static> SingleSubscriberSet<Callback> {
     }
 
     /// Invokes each active callback, removing subscriptions for which `f` returns false.
-    pub fn retain(&self, mut f: impl FnMut(&mut Callback) -> bool) {
+    pub(crate) fn retain(&self, mut f: impl FnMut(&mut Callback) -> bool) {
         let mut subscribers = mem::take(&mut self.0.borrow_mut().subscribers);
-        subscribers.retain(|_, subscriber| subscriber.retain(&mut f));
+        let _cancelled = Subscriber::retain_batch(&mut subscribers, &mut f);
         self.0.borrow_mut().subscribers.append(&mut subscribers);
     }
 }
 
 impl<Callback> Subscriber<Callback> {
+    /// Drop callbacks cancelled by later subscribers only after restoring the batch
+    /// and releasing the registry borrow. Their captures may cancel more subscribers.
+    fn retain_batch(
+        subscribers: &mut BTreeMap<usize, Self>,
+        f: &mut impl FnMut(&mut Callback) -> bool,
+    ) -> Vec<Self> {
+        subscribers.retain(|_, subscriber| subscriber.retain(f));
+        subscribers
+            .extract_if(.., |_, subscriber| {
+                subscriber.state.get() == SubscriberState::Dropped
+            })
+            .map(|(_, subscriber)| subscriber)
+            .collect()
+    }
+
     fn retain(&mut self, f: &mut impl FnMut(&mut Callback) -> bool) -> bool {
         match self.state.get() {
             SubscriberState::Pending => true,
@@ -315,6 +333,65 @@ impl std::fmt::Debug for Subscription {
 mod tests {
     use super::*;
     use crate::{Global, TestApp};
+
+    fn nested_subscription(
+        insert: impl Fn(Box<dyn FnMut()>) -> Subscription,
+    ) -> (Subscription, Rc<Cell<usize>>) {
+        let calls = Rc::new(Cell::new(0));
+        let first = insert(Box::new({
+            let calls = calls.clone();
+            move || calls.set(calls.get() + 1)
+        }));
+        let second = insert(Box::new(move || {
+            let _keep_alive = &first;
+        }));
+        (second, calls)
+    }
+
+    #[test]
+    fn dropping_nested_subscription() {
+        let set = SubscriberSet::new();
+        let (second, capture) = nested_subscription(|callback| set.insert(1, callback));
+        drop(second);
+        assert_eq!(Rc::strong_count(&capture), 1);
+    }
+
+    #[test]
+    fn dropping_single_nested_subscription() {
+        let set = SingleSubscriberSet::new();
+        let (second, capture) = nested_subscription(|callback| set.insert(callback));
+        drop(second);
+        assert_eq!(Rc::strong_count(&capture), 1);
+    }
+
+    #[test]
+    fn backward_cancellation_releases_nested_subscription() {
+        let set = SubscriberSet::new();
+        let (second, capture) = nested_subscription(|callback| set.insert(1, callback));
+        let mut second = Some(second);
+        set.insert(1, Box::new(move || drop(second.take())))
+            .detach();
+        set.retain(&1, |callback| {
+            callback();
+            true
+        });
+        assert_eq!(capture.get(), 1);
+        assert_eq!(Rc::strong_count(&capture), 1);
+    }
+
+    #[test]
+    fn single_backward_cancellation_releases_nested_subscription() {
+        let set = SingleSubscriberSet::new();
+        let (second, capture) = nested_subscription(|callback| set.insert(callback));
+        let mut second = Some(second);
+        set.insert(Box::new(move || drop(second.take()))).detach();
+        set.retain(|callback| {
+            callback();
+            true
+        });
+        assert_eq!(capture.get(), 1);
+        assert_eq!(Rc::strong_count(&capture), 1);
+    }
 
     #[test]
     fn test_immediate_and_pending_insertions() {

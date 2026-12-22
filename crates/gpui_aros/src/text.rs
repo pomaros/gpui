@@ -1,6 +1,6 @@
 //! Text system for the AROS backend.
 //!
-//! `gpui_wgpu::CosmicTextSystem` is OS-independent (cosmic-text / swash /
+//! `gpui_renderer_wgpu::CosmicTextSystem` is OS-independent (cosmic-text / swash /
 //! fontdb only), so we reuse it directly with the same bundled fonts gpui_web
 //! embeds. System-font enumeration is off; only the bundled faces are loaded.
 
@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use gpui::PlatformTextSystem;
-pub(crate) use gpui_wgpu::CosmicTextSystem;
+pub(crate) use gpui_renderer_wgpu::CosmicTextSystem;
 
 static BUNDLED_FONTS: &[&[u8]] = &[
     include_bytes!("../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"),
