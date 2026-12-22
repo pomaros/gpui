@@ -11,10 +11,12 @@
 //! foreground runnable again, yet other threads still schedule them: a thread
 //! the dispatcher does not own wakes a task, drops a `Task` handle (which
 //! schedules the runnable so its future gets dropped), or drops the last
-//! waker. Such a runnable is dropped when it arrives on the owner thread,
-//! where its future may be destroyed, and leaked when it arrives on any other
-//! thread, as GPUI's Linux and threaded dispatchers do. The program is ending;
-//! its allocator returns the leaked memory.
+//! waker. So does the owner itself, when the application is destroyed. Such a
+//! runnable is leaked, as GPUI's Linux and Windows backends do. It may not be
+//! dropped, not even on the owner: `push` runs inside a wake, whose caller may
+//! hold a lock that the future's destructor takes again. (Zed did not quit:
+//! dropping a `watch::Sender` woke a task that held the matching receiver.)
+//! The program is ending; its allocator returns the leaked memory.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -27,9 +29,7 @@ use parking_lot::Mutex;
 pub(crate) enum Admission {
     /// Queued for the owner.
     Queued,
-    /// The queue is closed; the item was dropped on the owner thread.
-    Dropped,
-    /// The queue is closed; the item arrived on another thread and was leaked.
+    /// The queue is closed; the item was leaked.
     Leaked,
 }
 
@@ -70,14 +70,8 @@ impl<T> MainQueue<T> {
         }
         drop(state);
         self.refused.fetch_add(1, Ordering::Relaxed);
-        // Never under the lock: destroying a future can schedule more work.
-        if self.is_owner() {
-            drop(item);
-            Admission::Dropped
-        } else {
-            std::mem::forget(item);
-            Admission::Leaked
-        }
+        std::mem::forget(item);
+        Admission::Leaked
     }
 
     /// The next item, popped under the lock and returned without it so the
@@ -138,7 +132,7 @@ mod tests {
     }
 
     #[test]
-    fn closed_queue_drops_on_owner_and_leaks_elsewhere() {
+    fn closed_queue_leaks_on_every_thread() {
         let drops = Arc::new(AtomicUsize::new(0));
         let queue = Arc::new(MainQueue::new());
         assert_eq!(queue.push(Counted(drops.clone())), Admission::Queued);
@@ -148,8 +142,8 @@ mod tests {
         assert_eq!(drops.load(Ordering::SeqCst), 1);
         assert!(queue.close().is_none());
 
-        assert_eq!(queue.push(Counted(drops.clone())), Admission::Dropped);
-        assert_eq!(drops.load(Ordering::SeqCst), 2);
+        assert_eq!(queue.push(Counted(drops.clone())), Admission::Leaked);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
 
         let other = queue.clone();
         let other_drops = drops.clone();
@@ -157,7 +151,7 @@ mod tests {
             .join()
             .expect("push from another thread");
         assert_eq!(admission, Admission::Leaked);
-        assert_eq!(drops.load(Ordering::SeqCst), 2);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
         assert_eq!(queue.refused(), 2);
         assert!(queue.pop().is_none());
     }
@@ -244,13 +238,14 @@ mod tests {
         assert!(!dispatcher.background_used.load(Ordering::SeqCst));
     }
 
-    /// The same cancellation arriving on the owner drops the future there.
+    /// Zed's quit deadlock: the application's destruction wakes a foreground
+    /// task under a lock, and the task's future takes that lock when dropped.
     #[test]
-    fn local_task_canceled_on_owner_after_close_is_destroyed() {
-        struct Flag(Arc<AtomicBool>);
-        impl Drop for Flag {
+    fn wake_under_a_lock_on_the_owner_after_close_does_not_destroy_the_future() {
+        struct TakesLock(Arc<Mutex<()>>, Arc<AtomicBool>);
+        impl Drop for TakesLock {
             fn drop(&mut self) {
-                self.0.store(true, Ordering::SeqCst);
+                self.1.store(self.0.try_lock().is_none(), Ordering::SeqCst);
             }
         }
         let dispatcher = Arc::new(MainOnly {
@@ -258,17 +253,22 @@ mod tests {
             background_used: AtomicBool::new(false),
         });
         let foreground = ForegroundExecutor::new(dispatcher.clone());
-        let dropped = Arc::new(AtomicBool::new(false));
-        let flag = Flag(dropped.clone());
-        let (_sender, receiver) = futures::channel::oneshot::channel::<()>();
-        let task = foreground.spawn(async move {
-            let _flag = flag;
-            let _ = receiver.await;
-        });
+        let lock = Arc::new(Mutex::new(()));
+        let would_deadlock = Arc::new(AtomicBool::new(false));
+        let held = TakesLock(lock.clone(), would_deadlock.clone());
+        let (sender, receiver) = futures::channel::oneshot::channel::<()>();
+        foreground
+            .spawn(async move {
+                let _held = held;
+                let _ = receiver.await;
+            })
+            .detach();
         pump(&dispatcher);
         drop(dispatcher.queue.close().expect("owner closes"));
-        drop(task);
-        assert!(dropped.load(Ordering::SeqCst));
+        let guard = lock.lock();
+        drop(sender);
+        drop(guard);
+        assert!(!would_deadlock.load(Ordering::SeqCst));
         assert_eq!(dispatcher.queue.refused(), 1);
     }
 }

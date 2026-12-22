@@ -365,8 +365,8 @@ impl PlatformDispatcher for ArosDispatcher {
     // After shutdown, threads the dispatcher does not own (and the drop of
     // the application on the main thread) still wake, cancel and release
     // tasks until the program ends. That is the normal end of every run, as
-    // on GPUI's Linux backend: refused work is retained, dropped where that
-    // is safe or leaked (see BlockingQueue and main_queue), never run.
+    // on GPUI's Linux backend: refused work is retained or leaked (see
+    // BlockingQueue and main_queue), never run.
 
     fn dispatch(&self, runnable: RunnableVariant, _priority: Priority) {
         if !self.background_queue.push(runnable) {
@@ -380,7 +380,7 @@ impl PlatformDispatcher for ArosDispatcher {
             // the poll granularity (~2 ms) instead of the frame budget. Safe
             // from any thread (AROS threads are exec tasks); no-op pre-init.
             Admission::Queued => unsafe { glue::gpa_wake_main() },
-            Admission::Dropped | Admission::Leaked => {
+            Admission::Leaked => {
                 log::trace!("gpui_aros: foreground runnable after shutdown");
             }
         }
