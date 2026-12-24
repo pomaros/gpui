@@ -1042,7 +1042,7 @@ impl PlatformWindow for ArosWindow {
             .and_then(|path| CString::new(path.into_os_string().into_encoded_bytes()).ok())
             .unwrap_or_default();
         let name = CString::new(crate::input::to_latin1_lossy(&state.title)).unwrap_or_default();
-        // SAFETY: valid handle; Workbench copies the name, the glue keeps the image.
+        // SAFETY: valid handle; the glue keeps its own copy of the name.
         unsafe { glue::gpa_minimize(state.handle, program.as_ptr(), name.as_ptr()) };
     }
 

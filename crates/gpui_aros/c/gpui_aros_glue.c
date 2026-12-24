@@ -84,6 +84,7 @@ typedef struct GpaWindow {
     /* The window is hidden and this icon on the desktop brings it back. */
     struct AppIcon *appicon;
     struct DiskObject *appicon_image;
+    char appicon_name[128]; /* Workbench keeps the pointer, not the text */
     UBYTE *drop;
     ULONG drop_len;
     int drop_x, drop_y;
@@ -638,7 +639,7 @@ static void gpa_restore(GpaWindow *w, int show)
     }
     w->appicon_image = NULL;
     if (show) {
-        ShowWindow(w->win, NULL);
+        ShowWindow(w->win, WINDOW_FRONTMOST);
         ActivateWindow(w->win);
     }
 }
@@ -659,7 +660,8 @@ void gpa_minimize(void *handle, const char *program, const char *name)
     if (w->appicon_image) {
         w->appicon_image->do_CurrentX = NO_ICON_POSITION;
         w->appicon_image->do_CurrentY = NO_ICON_POSITION;
-        w->appicon = AddAppIconA(0, (IPTR)w, (STRPTR)name, &gpa_app_port, BNULL,
+        strlcpy(w->appicon_name, name, sizeof(w->appicon_name));
+        w->appicon = AddAppIconA(0, (IPTR)w, (STRPTR)w->appicon_name, &gpa_app_port, BNULL,
                                  w->appicon_image, NULL);
         if (w->appicon) {
             HideWindow(w->win);
