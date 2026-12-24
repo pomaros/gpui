@@ -46,7 +46,11 @@ struct ArosWindowCallbacks {
 struct ArosWindowState {
     handle: *mut c_void,
     renderer: Option<WindowRenderer>,
+    /// Position of the Intuition window and size of its interior, in GPUI's
+    /// logical pixels: the screen's pixels divided by `scale`.
     bounds: Bounds<Pixels>,
+    /// Screen pixels per logical pixel (the screen's scale preference).
+    scale: f32,
     title: String,
     input_handler: Option<PlatformInputHandler>,
     is_active: bool,
@@ -125,10 +129,10 @@ impl ArosWindow {
         // The window opens at the restore size: a maximized or fullscreen
         // state is not kept across sessions.
         let bounds = params.window_bounds.get_bounds();
-        let width = f32::from(bounds.size.width).max(1.0) as i32;
-        let height = f32::from(bounds.size.height).max(1.0) as i32;
-        let x = f32::from(bounds.origin.x) as i32;
-        let y = f32::from(bounds.origin.y) as i32;
+        // SAFETY: FFI; reads the public screen's scale.
+        let scale = scale_from_percent(unsafe { glue::gpa_screen_scale() });
+        let (x, y) = to_device(bounds.origin.x, bounds.origin.y, scale);
+        let (width, height) = to_device(bounds.size.width, bounds.size.height, scale);
 
         let title = params
             .titlebar
@@ -139,13 +143,26 @@ impl ArosWindow {
         let c_title = CString::new(title.clone()).unwrap_or_default();
 
         // SAFETY: FFI to the glue; returns null on failure.
-        let raw = unsafe { glue::gpa_open_window(x, y, width, height, c_title.as_ptr()) };
+        let raw = unsafe { glue::gpa_open_window(x, y, width.max(1), height.max(1), c_title.as_ptr()) };
         if raw.is_null() {
             anyhow::bail!("gpa_open_window failed");
         }
 
-        // The drawable is the window interior, one device pixel per point:
-        // the CPU renderer blits straight into the RastPort.
+        // Intuition fits the window to the screen, so its own numbers count.
+        let (mut width, mut height) = (0i32, 0i32);
+        let (mut x, mut y) = (0i32, 0i32);
+        // SAFETY: valid handle; both write their out-params.
+        unsafe {
+            glue::gpa_inner_size(raw, &mut width, &mut height);
+            glue::gpa_window_origin(raw, &mut x, &mut y);
+        }
+        let bounds = Bounds {
+            origin: to_logical(x, y, scale),
+            size: logical_size(width, height, scale),
+        };
+
+        // The drawable is the window interior in the screen's pixels: the
+        // CPU renderer blits straight into the RastPort.
         let device_size = device_size(width, height);
         let renderer = match WindowRenderer::new(raw, device_size) {
             Ok(renderer) => renderer,
@@ -160,6 +177,7 @@ impl ArosWindow {
             handle: raw,
             renderer: Some(renderer),
             bounds,
+            scale,
             title,
             input_handler: None,
             is_active: true,
@@ -301,8 +319,12 @@ impl ArosWindowInner {
         match event.kind {
             glue::GPA_EVENT_CLOSE => self.handle_close(),
             glue::GPA_EVENT_NEWSIZE => self.handle_resize(),
+            glue::GPA_EVENT_SCALE => self.handle_scale(event.code),
             glue::GPA_EVENT_MOVED => {
-                self.state.borrow_mut().bounds.origin = Point { x: px(event.x as f32), y: px(event.y as f32) };
+                {
+                    let mut state = self.state.borrow_mut();
+                    state.bounds.origin = to_logical(event.x, event.y, state.scale);
+                }
                 let callback = self.callbacks.borrow_mut().moved.take();
                 if let Some(mut callback) = callback {
                     callback();
@@ -625,11 +647,9 @@ impl ArosWindowInner {
     }
 
     fn set_mouse_position(&self, x: c_int, y: c_int) -> Point<Pixels> {
-        let position = Point {
-            x: px(x as f32),
-            y: px(y as f32),
-        };
-        self.state.borrow_mut().mouse_position = position;
+        let mut state = self.state.borrow_mut();
+        let position = to_logical(x, y, state.scale);
+        state.mouse_position = position;
         position
     }
 
@@ -663,25 +683,44 @@ impl ArosWindowInner {
         }
     }
 
+    /// The screen's scale changed. The window keeps its logical size, so it
+    /// asks Intuition for the matching size in pixels (NEWSIZE follows if
+    /// that differs); what it shows is laid out again at the new scale now.
+    fn handle_scale(&self, percent: c_int) {
+        let scale = scale_from_percent(percent);
+        let (handle, size) = {
+            let mut state = self.state.borrow_mut();
+            if state.scale == scale {
+                return;
+            }
+            state.scale = scale;
+            state.renderer.as_mut().unwrap().invalidate();
+            (state.handle, state.bounds.size)
+        };
+        let (width, height) = to_device(size.width, size.height, scale);
+        // The strip is laid out with the fonts of one scale.
+        self.apply_menus();
+        self.handle_resize();
+        // SAFETY: valid handle; asynchronous.
+        unsafe { glue::gpa_set_size(handle, width.max(1), height.max(1)) };
+    }
+
     fn handle_resize(&self) {
         let handle = self.state.borrow().handle;
         let (mut w, mut h) = (0i32, 0i32);
         // SAFETY: valid handle; writes both out-params.
         unsafe { glue::gpa_inner_size(handle, &mut w, &mut h) };
         let (w, h) = (w.max(1), h.max(1));
-        let size = Size {
-            width: px(w as f32),
-            height: px(h as f32),
-        };
-        {
+        let (size, scale) = {
             let mut state = self.state.borrow_mut();
+            let size = logical_size(w, h, state.scale);
             state.bounds.size = size;
             state.renderer.as_mut().unwrap().update_drawable_size(device_size(w, h));
-        }
+            (size, state.scale)
+        };
         let taken = self.callbacks.borrow_mut().resize.take();
         if let Some(mut f) = taken {
-            // The same factor `scale_factor()` returns.
-            f(size, SCALE_FACTOR);
+            f(size, scale);
             self.callbacks.borrow_mut().resize = Some(f);
         }
     }
@@ -728,8 +767,26 @@ impl ArosWindowInner {
     }
 }
 
-/// Device pixels per logical point. The window interior is the drawable.
-const SCALE_FACTOR: f32 = 1.0;
+/// GPUI's scale factor for Intuition's scale in percent.
+fn scale_from_percent(percent: c_int) -> f32 {
+    percent.clamp(100, 400) as f32 / 100.0
+}
+
+/// The screen's pixels for a logical position or size.
+fn to_device(x: Pixels, y: Pixels, scale: f32) -> (c_int, c_int) {
+    let device = |v: Pixels| (f32::from(v) * scale).round() as c_int;
+    (device(x), device(y))
+}
+
+/// The logical position of a pixel.
+fn to_logical(x: c_int, y: c_int, scale: f32) -> Point<Pixels> {
+    Point { x: px(x as f32 / scale), y: px(y as f32 / scale) }
+}
+
+/// The logical size of a window interior in pixels.
+fn logical_size(width: c_int, height: c_int, scale: f32) -> Size<Pixels> {
+    Size { width: px(width as f32 / scale), height: px(height as f32 / scale) }
+}
 
 /// Drawable (pixmap) size for a window inner size.
 fn device_size(inner_w: i32, inner_h: i32) -> Size<DevicePixels> {
@@ -786,28 +843,25 @@ impl PlatformWindow for ArosWindow {
     }
 
     fn resize(&mut self, size: Size<Pixels>) {
-        let handle = self.inner.state.borrow().handle;
-        let w = f32::from(size.width).max(1.0) as c_int;
-        let h = f32::from(size.height).max(1.0) as c_int;
+        let state = self.inner.state.borrow();
+        let (w, h) = to_device(size.width, size.height, state.scale);
         // SAFETY: valid handle. ChangeWindowBox is asynchronous; the
         // NEWSIZE event drives the renderer/GPUI resize path.
-        unsafe { glue::gpa_set_size(handle, w, h) };
+        unsafe { glue::gpa_set_size(state.handle, w.max(1), h.max(1)) };
     }
 
     /// [`Self::bounds`] is the position of the Intuition window with the size
     /// of its interior, and so is `bounds` here.
     fn set_bounds(&mut self, bounds: Bounds<Pixels>, _display_id: Option<DisplayId>) {
-        let handle = self.inner.state.borrow().handle;
-        let x = f32::from(bounds.origin.x) as c_int;
-        let y = f32::from(bounds.origin.y) as c_int;
-        let w = f32::from(bounds.size.width).max(1.0) as c_int;
-        let h = f32::from(bounds.size.height).max(1.0) as c_int;
+        let state = self.inner.state.borrow();
+        let (x, y) = to_device(bounds.origin.x, bounds.origin.y, state.scale);
+        let (w, h) = to_device(bounds.size.width, bounds.size.height, state.scale);
         // SAFETY: valid handle; asynchronous like `resize`.
-        unsafe { glue::gpa_set_box(handle, x, y, w, h) };
+        unsafe { glue::gpa_set_box(state.handle, x, y, w.max(1), h.max(1)) };
     }
 
     fn scale_factor(&self) -> f32 {
-        SCALE_FACTOR
+        self.inner.state.borrow().scale
     }
 
     fn appearance(&self) -> WindowAppearance {

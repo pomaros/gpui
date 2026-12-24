@@ -40,6 +40,8 @@ pub(crate) const GPA_EVENT_MENUPICK: c_int = 8;
 /// code = 1 when Intuition activated the window, 0 when it deactivated it.
 pub(crate) const GPA_EVENT_ACTIVATE: c_int = 9;
 pub(crate) const GPA_EVENT_MOVED: c_int = 10;
+/// code = the screen's new scale in percent.
+pub(crate) const GPA_EVENT_SCALE: c_int = 11;
 
 /// Mouse-button codes carried in `GpaEvent::code` for mousedown/up.
 pub(crate) const GPA_BUTTON_LEFT: c_int = 0;
@@ -92,6 +94,12 @@ unsafe extern "C" {
     /// menu strip. Intuition consults `WFLG_RMBTRAP` per input event, so this
     /// can be toggled while a qualifier is held — see the C side.
     pub(crate) fn gpa_set_rmb_trap(handle: *mut c_void, on: c_int);
+
+    /// The window's top left corner on its screen, in pixels.
+    pub(crate) fn gpa_window_origin(handle: *mut c_void, out_x: *mut c_int, out_y: *mut c_int);
+
+    /// The scale of the screen the windows open on, in percent (100 = 1:1).
+    pub(crate) fn gpa_screen_scale() -> c_int;
 
     pub(crate) fn gpa_screen_size(out_w: *mut c_int, out_h: *mut c_int) -> c_int;
 

@@ -79,6 +79,7 @@ enum {
     GPA_EVENT_MENUPICK = 8, /* code = the item id passed to gpa_set_menus */
     GPA_EVENT_MOVED = 10,
     GPA_EVENT_ACTIVATE = 9, /* code = 1 window activated, 0 deactivated */
+    GPA_EVENT_SCALE = 11,   /* code = the screen's new scale in percent */
 };
 
 typedef struct GpaEvent {
@@ -336,6 +337,41 @@ static char *gpa_strdup(const char *s)
     return copy;
 }
 
+/* The scale of a screen in percent, 100 where the system has none. */
+static int gpa_scale_of(struct Screen *screen)
+{
+#ifdef SA_Scale
+    IPTR percent = 0;
+
+    if (GetAttr(SA_Scale, (Object *)screen, &percent) && percent >= 100
+        && percent <= 400)
+        return (int)percent;
+#endif
+    (void)screen;
+    return 100;
+}
+
+/* The scale of the (public) screen the windows open on, in percent. */
+int gpa_screen_scale(void)
+{
+    int percent = 100;
+    struct Screen *screen;
+
+    if (gpa_init() != 0 || !(screen = LockPubScreen(NULL)))
+        return 100;
+    percent = gpa_scale_of(screen);
+    UnlockPubScreen(NULL, screen);
+    return percent;
+}
+
+/* Smallest interior the size gadget allows, in points. */
+#define GPA_MIN_WIDTH 320
+#define GPA_MIN_HEIGHT 200
+
+/* The window is scale-aware where the system scales screens: its pixels are
+ * the screen's, GPUI draws at the screen's scale, and all sizes here are in
+ * pixels. Intuition gives every other window a private bitmap and copies each
+ * frame of it to the screen on the input.device task, also at 100 %. */
 void *gpa_open_window(int x, int y, int inner_w, int inner_h,
                       const char *title)
 {
@@ -347,6 +383,7 @@ void *gpa_open_window(int x, int y, int inner_w, int inner_h,
         return NULL;
 
     w->title = gpa_strdup(title);
+    int scale = gpa_screen_scale();
 
     w->win = OpenWindowTags(NULL,
         WA_Left, x,
@@ -358,14 +395,23 @@ void *gpa_open_window(int x, int y, int inner_w, int inner_h,
             | WFLG_SIZEGADGET | WFLG_ACTIVATE | WFLG_SMART_REFRESH,
         /* Without these, Intuition pins min and max to the opening size and the
            size gadget cannot move. Intuition clamps the maxima to the screen. */
-        WA_MinWidth, 320,
-        WA_MinHeight, 200,
+        WA_MinWidth, GPA_MIN_WIDTH * scale / 100,
+        WA_MinHeight, GPA_MIN_HEIGHT * scale / 100,
         WA_MaxWidth, 0xFFFF,
         WA_MaxHeight, 0xFFFF,
         WA_IDCMP, IDCMP_CLOSEWINDOW | IDCMP_NEWSIZE | IDCMP_REFRESHWINDOW | IDCMP_CHANGEWINDOW
             | IDCMP_MOUSEBUTTONS | IDCMP_MOUSEMOVE | IDCMP_RAWKEY
-            | IDCMP_MENUPICK | IDCMP_ACTIVEWINDOW | IDCMP_INACTIVEWINDOW,
+            | IDCMP_MENUPICK | IDCMP_ACTIVEWINDOW | IDCMP_INACTIVEWINDOW
+#ifdef WA_ScaleAware
+            | IDCMP_CHANGESCALE
+#endif
+            ,
         WA_ReportMouse, TRUE,
+        /* A size saved on a larger screen, or at a smaller scale, still opens. */
+        WA_AutoAdjust, TRUE,
+#ifdef WA_ScaleAware
+        WA_ScaleAware, TRUE,
+#endif
         TAG_DONE);
 
     if (!w->win) {
@@ -474,6 +520,15 @@ int gpa_poll_event(void *handle, GpaEvent *out)
         case IDCMP_NEWSIZE:
             kind = GPA_EVENT_NEWSIZE;
             break;
+#ifdef WA_ScaleAware
+        case IDCMP_CHANGESCALE:
+            /* Several changes may be queued: the screen has the last one. */
+            kind = GPA_EVENT_SCALE;
+            code = gpa_scale_of(w->win->WScreen);
+            WindowLimits(w->win, GPA_MIN_WIDTH * code / 100,
+                         GPA_MIN_HEIGHT * code / 100, 0, 0);
+            break;
+#endif
         case IDCMP_ACTIVEWINDOW:
             kind = GPA_EVENT_ACTIVATE;
             code = 1;
@@ -679,6 +734,16 @@ void gpa_inner_size(void *handle, int *out_w, int *out_h)
         *out_w = width;
     if (out_h)
         *out_h = height;
+}
+
+/* The window's top left corner on its screen, as GPA_EVENT_MOVED reports it. */
+void gpa_window_origin(void *handle, int *out_x, int *out_y)
+{
+    GpaWindow *w = handle;
+    int have = w && w->win;
+
+    *out_x = have ? w->win->LeftEdge : 0;
+    *out_y = have ? w->win->TopEdge : 0;
 }
 
 /* Route the right mouse button to the app instead of Intuition's menus.
@@ -987,7 +1052,17 @@ int gpa_set_menus(void *handle, const GpaMenuSpec *specs, int count)
     }
     nm[count].nm_Type = NM_END;
 
-    w->vi = GetVisualInfoA(w->win->WScreen, NULL);
+    /* Menus of a scale-aware window are laid out in the screen's pixels. */
+    struct TagItem vi_tags[] = { { TAG_DONE, 0 }, { TAG_DONE, 0 } };
+#if defined(SA_RenderContext) && defined(GTVI_RenderContext)
+    IPTR context = 0;
+    if (GetAttr(SA_RenderContext, (Object *)w->win->WScreen, &context)
+        && context) {
+        vi_tags[0].ti_Tag = GTVI_RenderContext;
+        vi_tags[0].ti_Data = context;
+    }
+#endif
+    w->vi = GetVisualInfoA(w->win->WScreen, vi_tags);
     struct Menu *strip = w->vi ? CreateMenusA(nm, NULL) : NULL;
     int ok = 0;
     if (strip && LayoutMenusA(strip, w->vi, NULL)
