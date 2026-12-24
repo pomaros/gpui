@@ -182,6 +182,7 @@ impl WindowRenderer {
             Self::Gpu {
                 renderer: gpu,
                 first_frame_submitted,
+                ..
             } => {
                 if gpu.draw(scene) {
                     if !*first_frame_submitted {
