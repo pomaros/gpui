@@ -336,6 +336,17 @@ fn read_tile_out_of_range_yields_none_not_panic() {
 // pure mapping layer that surrounds it.
 
 #[test]
+fn alt_types_the_ascii_characters_of_the_layout() {
+    use crate::input::alt_types_character;
+    assert!(alt_types_character(true, "8", Some("{")));
+    assert!(alt_types_character(true, "g", Some("@")));
+    assert!(!alt_types_character(true, "a", Some("\u{e5}")));
+    assert!(!alt_types_character(true, "l", Some("l")));
+    assert!(!alt_types_character(true, "l", None));
+    assert!(!alt_types_character(false, "8", Some("(")));
+}
+
+#[test]
 fn rawkey_named_keys_match_backend_vocabulary() {
     use crate::input::key_name;
     for (code, name) in [

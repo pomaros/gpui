@@ -86,6 +86,14 @@ pub fn to_latin1_lossy(s: &str) -> Vec<u8> {
     out
 }
 
+/// Whether Alt is the way this keyboard types an ASCII character: on a Swiss
+/// or French layout `{`, `[`, `@`, `#` or `\\` need it. Text then comes before
+/// the shortcuts, as with AltGr on Windows. Other characters (`å` for Alt-A)
+/// leave the key to the shortcuts.
+pub fn alt_types_character(alt: bool, key: &str, typed: Option<&str>) -> bool {
+    alt && typed.is_some_and(|typed| typed.len() == 1 && typed != " " && typed != key)
+}
+
 /// The GPUI keybinding name for a rawkey code: named keys from the (stable
 /// Amiga) code table, everything else from the keymap's unmodified
 /// translation — so a French layout's `a` binds as "a" even though the code

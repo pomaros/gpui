@@ -587,7 +587,9 @@ impl ArosWindowInner {
         // A dead key has no character of its own, yet with a modifier it can
         // type one (Alt gives `=` on such a key of the Swiss layout): that
         // character then names the key.
-        let key = key_name(down_code, &event.base_chars)
+        let base_name = key_name(down_code, &event.base_chars);
+        let key = base_name
+            .clone()
             .or_else(|| key_name(down_code, &event.chars));
         // GPUI_AROS_KEYLOG=1: every raw key as the backend sees it, to tell
         // a key that never arrives from one GPUI does not bind.
@@ -622,6 +624,11 @@ impl ArosWindowInner {
             latin1_to_string(&event.chars).filter(|s| !s.chars().any(char::is_control))
         };
 
+        let prefer_character_input = input::alt_types_character(
+            modifiers.alt,
+            base_name.as_deref().unwrap_or_default(),
+            key_char.as_deref(),
+        );
         let keystroke = Keystroke {
             modifiers,
             key,
@@ -631,11 +638,15 @@ impl ArosWindowInner {
             self.fire_input(PlatformInput::KeyUp(KeyUpEvent { keystroke }));
         } else {
             self.key_pressed.set(true);
-            self.fire_input(PlatformInput::KeyDown(KeyDownEvent {
+            let propagated = self.fire_input(PlatformInput::KeyDown(KeyDownEvent {
                 keystroke,
                 is_held: qualifier & input::IEQUALIFIER_REPEAT != 0,
-                prefer_character_input: false,
+                prefer_character_input,
             }));
+            // An Alt shortcut that ran leaves no character behind.
+            if modifiers.alt && !prefer_character_input && !propagated {
+                return;
+            }
             // A printable character is text for whatever input is focused.
             // This runs REGARDLESS of whether the KeyDown propagated: a
             // focused text input consumes the KeyDown for its own bindings
