@@ -706,14 +706,19 @@ fn asl_request(req: AslRequest) -> Result<Option<Vec<PathBuf>>> {
 
 /// The CPUs the threads of a GPUI process run on. Native AROS starts every
 /// task on the boot CPU only: a program has to say that it may run on the
-/// others. `GPUI_AROS_CPUS` names them: `performance` (the default: the
-/// CPUs the kernel rates most capable, the M1's four Firestorm cores),
-/// `any`, `boot`, or a list such as "4-7"; the threads started so far move
-/// there and every later one starts there, the main task (windows,
-/// drawing, GL) with them.
+/// others. `GPUI_AROS_CPUS` names them: `any` (the default), `performance`
+/// (the CPUs the kernel rates most capable, the M1's four Firestorm cores),
+/// `boot`, or a list such as "4-7"; the threads started so far move there
+/// and every later one starts there, the main task (windows, drawing, GL)
+/// with them.
+///
+/// `any` because the kernel already gives a waking task the most capable
+/// idle CPU. Held to four CPUs, a program with more busy threads than that
+/// makes the main task wait its turn, 5 to 140 ms at a time, while the
+/// other CPUs are idle.
 fn set_process_cpus(spec: Option<&str>) {
     let explicit = spec.map(str::trim).filter(|s| !s.is_empty());
-    let spec = explicit.unwrap_or("performance");
+    let spec = explicit.unwrap_or("any");
     if spec == "boot" {
         return;
     }
