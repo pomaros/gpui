@@ -376,6 +376,10 @@ fn printable_keys_come_from_the_keymap_lowercased() {
     assert_eq!(key_name(0x10, b"A\0").as_deref(), Some("a"), "capslock-proof");
     // Unmapped code with no chars: nothing sensible to report.
     assert_eq!(key_name(0x7F, b"\0"), None);
+    // A dead key without a modifier has no name; the character that a modifier
+    // makes of it does (Alt gives `=` on the Swiss layout).
+    assert_eq!(key_name(0x0C, b"\0"), None);
+    assert_eq!(key_name(0x0C, b"=\0").as_deref(), Some("="));
 }
 
 #[test]

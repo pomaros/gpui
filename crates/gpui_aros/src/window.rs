@@ -573,7 +573,11 @@ impl ArosWindowInner {
             return;
         }
 
-        let key = key_name(down_code, &event.base_chars);
+        // A dead key has no character of its own, yet with a modifier it can
+        // type one (Alt gives `=` on such a key of the Swiss layout): that
+        // character then names the key.
+        let key = key_name(down_code, &event.base_chars)
+            .or_else(|| key_name(down_code, &event.chars));
         // GPUI_AROS_KEYLOG=1: every raw key as the backend sees it, to tell
         // a key that never arrives from one GPUI does not bind.
         static KEYLOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
