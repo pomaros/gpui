@@ -140,7 +140,7 @@ impl ArosWindow {
             .and_then(|t| t.title.as_ref())
             .map(|t| t.to_string())
             .unwrap_or_default();
-        let c_title = CString::new(title.clone()).unwrap_or_default();
+        let c_title = CString::new(crate::input::to_latin1_lossy(&title)).unwrap_or_default();
 
         // SAFETY: FFI to the glue; returns null on failure.
         let raw = unsafe { glue::gpa_open_window(x, y, width.max(1), height.max(1), c_title.as_ptr()) };
