@@ -272,6 +272,11 @@ impl ArosWindowInner {
         if self.state.borrow().closed {
             return;
         }
+        self.draw_now();
+    }
+
+    /// Draw outside the ticks, if anything changed.
+    fn draw_now(&self) {
         self.demand.clear_wake();
         self.run_frame(RequestFrameOptions {
             signal_at: PlatformFrameSignal::capture(Instant::now),
@@ -793,7 +798,12 @@ impl ArosWindowInner {
         // SAFETY: valid handle.
         unsafe { glue::gpa_activate_window(handle) };
         self.fire_input(PlatformInput::FileDrop(FileDropEvent::Entered { position, paths }));
+        // Workbench tells only the end of a drag. The places that take the
+        // files appear when the window is drawn with them over it: one frame
+        // for the drag, one for what it is over.
+        self.draw_now();
         self.fire_input(PlatformInput::FileDrop(FileDropEvent::Pending { position }));
+        self.draw_now();
         self.fire_input(PlatformInput::FileDrop(FileDropEvent::Submit { position }));
     }
 
