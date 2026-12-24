@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, DevicePixels, DispatchEventResult, DisplayId, FrameRequestSource,
     GpuSpecs, KeyDownEvent,
-    KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
+    FileDropEvent, KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal,
     PlatformInput,
     PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions,
@@ -96,6 +96,12 @@ pub(crate) struct ArosWindowInner {
     /// A key press reached GPUI since the run loop last looked: it may be
     /// drawn before the next tick (`draw_after_key`).
     key_pressed: Cell<bool>,
+    /// What GPUI asked for last, and what the window is; the run loop makes
+    /// them equal (`apply_fullscreen`).
+    fullscreen_wanted: Cell<bool>,
+    fullscreen: Cell<bool>,
+    /// The framed window's bounds while the window is full screen.
+    framed_bounds: Cell<Option<Bounds<Pixels>>>,
 }
 
 impl Drop for ArosWindowInner {
@@ -202,6 +208,9 @@ impl ArosWindow {
             frames,
             demand: Rc::new(FrameDemand::default()),
             key_pressed: Cell::new(false),
+            fullscreen_wanted: Cell::new(false),
+            fullscreen: Cell::new(false),
+            framed_bounds: Cell::new(None),
         });
 
         // Menus set before this window existed apply to it too (the strip
@@ -291,6 +300,7 @@ impl ArosWindowInner {
         if handle.is_null() {
             return;
         }
+        self.apply_fullscreen();
         let mut event = GpaEvent::default();
         // SAFETY: valid handle; gpa_poll_event returns 1 while events remain.
         while unsafe { glue::gpa_poll_event(handle, &mut event) } == 1 {
@@ -320,6 +330,7 @@ impl ArosWindowInner {
             glue::GPA_EVENT_CLOSE => self.handle_close(),
             glue::GPA_EVENT_NEWSIZE => self.handle_resize(),
             glue::GPA_EVENT_SCALE => self.handle_scale(event.code),
+            glue::GPA_EVENT_DROP => self.handle_drop(event),
             glue::GPA_EVENT_MOVED => {
                 {
                     let mut state = self.state.borrow_mut();
@@ -709,6 +720,72 @@ impl ArosWindowInner {
         unsafe { glue::gpa_set_size(handle, width.max(1), height.max(1)) };
     }
 
+    /// Bring the window to the state GPUI asked for. From the run loop, not
+    /// from `toggle_fullscreen`: GPUI is in the middle of an update there and
+    /// cannot take the resize that follows.
+    fn apply_fullscreen(&self) {
+        let on = self.fullscreen_wanted.get();
+        if on == self.fullscreen.get() || self.state.borrow().closed {
+            return;
+        }
+        {
+            let mut state = self.state.borrow_mut();
+            let handle = state.handle;
+            // SAFETY: valid handle; main task.
+            if unsafe { glue::gpa_set_fullscreen(handle, on as c_int) } != 0 {
+                log::warn!("the window cannot change to full screen = {on}");
+                self.fullscreen_wanted.set(self.fullscreen.get());
+                return;
+            }
+            let (mut w, mut h) = (0i32, 0i32);
+            // SAFETY: valid handle; writes both out-params.
+            unsafe { glue::gpa_inner_size(handle, &mut w, &mut h) };
+            let moved = state.renderer.as_mut().unwrap().move_to_window(handle, device_size(w, h));
+            if let Err(error) = moved {
+                log::error!("the new window has no surface: {error:#}");
+            }
+            // SAFETY: the renderer holds no surface of that window any more.
+            unsafe { glue::gpa_leave_retired(handle) };
+            if on {
+                self.framed_bounds.set(Some(state.bounds));
+                state.bounds.origin = Point::default();
+            } else if let Some(bounds) = self.framed_bounds.take() {
+                state.bounds = bounds;
+            }
+        }
+        self.fullscreen.set(on);
+        self.handle_resize();
+        self.frames.require_presentation(&self.demand, Instant::now());
+    }
+
+    /// Icons from the desktop: GPUI sees the files enter and fall at once,
+    /// since Workbench reports only the end of a drag.
+    fn handle_drop(&self, event: &GpaEvent) {
+        let handle = self.state.borrow().handle;
+        let mut buf: *mut c_void = std::ptr::null_mut();
+        let mut len: c_int = 0;
+        // SAFETY: valid handle; on success `buf` holds `len` bytes to give back.
+        let paths = unsafe {
+            if glue::gpa_take_drop(handle, &mut buf, &mut len) != 0 || buf.is_null() {
+                return;
+            }
+            let bytes = std::slice::from_raw_parts(buf as *const u8, len.max(0) as usize);
+            let paths = bytes
+                .split(|&b| b == 0)
+                .filter(|part| !part.is_empty())
+                .map(crate::requesters::path_from_bytes)
+                .collect();
+            glue::gpa_free(buf);
+            gpui::ExternalPaths(paths)
+        };
+        let position = self.set_mouse_position(event.x, event.y);
+        // SAFETY: valid handle.
+        unsafe { glue::gpa_activate_window(handle) };
+        self.fire_input(PlatformInput::FileDrop(FileDropEvent::Entered { position, paths }));
+        self.fire_input(PlatformInput::FileDrop(FileDropEvent::Pending { position }));
+        self.fire_input(PlatformInput::FileDrop(FileDropEvent::Submit { position }));
+    }
+
     fn handle_resize(&self) {
         let handle = self.state.borrow().handle;
         let (mut w, mut h) = (0i32, 0i32);
@@ -835,11 +912,15 @@ impl PlatformWindow for ArosWindow {
     }
 
     fn is_maximized(&self) -> bool {
-        false
+        // SAFETY: valid handle.
+        unsafe { glue::gpa_is_zoomed(self.inner.state.borrow().handle) != 0 }
     }
 
     fn window_bounds(&self) -> WindowBounds {
-        WindowBounds::Windowed(self.bounds())
+        match self.inner.framed_bounds.get() {
+            Some(framed) => WindowBounds::Fullscreen(framed),
+            None => WindowBounds::Windowed(self.bounds()),
+        }
     }
 
     fn content_size(&self) -> Size<Pixels> {
@@ -942,14 +1023,32 @@ impl PlatformWindow for ArosWindow {
 
     fn set_background_appearance(&self, _background_appearance: WindowBackgroundAppearance) {}
 
-    fn minimize(&self) {}
+    /// The window becomes an icon on the desktop, with the program's image.
+    fn minimize(&self) {
+        let state = self.inner.state.borrow();
+        let program = std::env::current_exe()
+            .ok()
+            .and_then(|path| CString::new(path.into_os_string().into_encoded_bytes()).ok())
+            .unwrap_or_default();
+        let name = CString::new(crate::input::to_latin1_lossy(&state.title)).unwrap_or_default();
+        // SAFETY: valid handle; Workbench copies the name, the glue keeps the image.
+        unsafe { glue::gpa_minimize(state.handle, program.as_ptr(), name.as_ptr()) };
+    }
 
-    fn zoom(&self) {}
+    fn zoom(&self) {
+        // SAFETY: valid handle; asynchronous like `resize`.
+        unsafe { glue::gpa_zoom(self.inner.state.borrow().handle) };
+    }
 
-    fn toggle_fullscreen(&self) {}
+    fn toggle_fullscreen(&self) {
+        self.inner.fullscreen_wanted.set(!self.inner.fullscreen_wanted.get());
+        // The run loop changes the window, before it sleeps again.
+        // SAFETY: FFI; only signals the main task.
+        unsafe { glue::gpa_wake_main() };
+    }
 
     fn is_fullscreen(&self) -> bool {
-        false
+        self.inner.fullscreen_wanted.get()
     }
 
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {

@@ -12,6 +12,7 @@ pub(crate) enum WindowRenderer {
     #[cfg(feature = "native-gpu")]
     Gpu {
         renderer: gpui_renderer_wgpu::WgpuRenderer,
+        context: gpui_renderer_wgpu::GpuContext,
         first_frame_submitted: bool,
     },
 }
@@ -25,8 +26,9 @@ impl WindowRenderer {
             let native = std::ptr::NonNull::new(native)
                 .ok_or_else(|| anyhow::anyhow!("Intuition window is unavailable"))?;
             let window = NativeWindowHandle(native);
+            let context = gpui_renderer_wgpu::GpuContext::default();
             let mut renderer = gpui_renderer_wgpu::WgpuRenderer::new(
-                Default::default(),
+                context.clone(),
                 &window,
                 gpui_renderer_wgpu::WgpuSurfaceConfig {
                     size,
@@ -64,6 +66,7 @@ impl WindowRenderer {
             );
             return Ok(Self::Gpu {
                 renderer,
+                context,
                 first_frame_submitted: false,
             });
         }
@@ -79,6 +82,43 @@ impl WindowRenderer {
             Self::Cpu(cpu) => cpu.sprite_atlas(),
             #[cfg(feature = "native-gpu")]
             Self::Gpu { renderer: gpu, .. } => gpu.sprite_atlas().clone(),
+        }
+    }
+
+    /// Draws from now on into the native window `handle` holds now, with the
+    /// same device, glyphs and images. The old window must still be open; it
+    /// may be closed when this returns.
+    pub(crate) fn move_to_window(
+        &mut self,
+        handle: *mut c_void,
+        size: Size<DevicePixels>,
+    ) -> anyhow::Result<()> {
+        match self {
+            Self::Cpu(cpu) => {
+                let _ = handle;
+                cpu.update_drawable_size(size);
+                cpu.invalidate();
+                Ok(())
+            }
+            #[cfg(feature = "native-gpu")]
+            Self::Gpu { renderer: gpu, context, .. } => {
+                let native = unsafe { glue::gpa_native_window(handle) };
+                let native = std::ptr::NonNull::new(native)
+                    .ok_or_else(|| anyhow::anyhow!("Intuition window is unavailable"))?;
+                let context = context.borrow();
+                let context = context
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("the GPU context is gone"))?;
+                gpu.replace_surface(
+                    &NativeWindowHandle(native),
+                    gpui_renderer_wgpu::WgpuSurfaceConfig {
+                        size,
+                        transparent: false,
+                        preferred_present_mode: None,
+                    },
+                    &context.instance,
+                )
+            }
         }
     }
 

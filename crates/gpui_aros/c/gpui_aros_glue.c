@@ -16,6 +16,8 @@
 #include <proto/dos.h>
 #include <proto/timer.h>
 #include <proto/openurl.h>
+#include <proto/workbench.h>
+#include <proto/icon.h>
 
 #include <intuition/intuition.h>
 #include <intuition/pointerclass.h>
@@ -30,6 +32,8 @@
 #include <libraries/asl.h>
 #include <libraries/gadtools.h>
 #include <workbench/startup.h>
+#include <workbench/workbench.h>
+#include <dos/dostags.h>
 
 #include <string.h>
 #include <stdio.h>
@@ -47,6 +51,9 @@ struct Library *KeymapBase;
  * lazily opened and non-fatal when missing: without gadtools there are no
  * pulldowns, without asl the path prompts return "cancelled". */
 struct Library *GadToolsBase;
+/* workbench.library delivers the icons dropped on a window; without it there
+ * is no dropping. */
+struct Library *WorkbenchBase;
 /* DOSBase comes from the C startup the final binary always links. */
 
 /* Queued MENUPICK actions: an Intuition menu drag can select several items
@@ -65,11 +72,36 @@ typedef struct GpaWindow {
     int menu_str_count;
     int picks[GPA_PICK_QUEUE];
     int pick_head, pick_tail;
+
+    /* While the window is full screen `win` is a borderless one of the size
+     * of the screen, and the framed window waits here, open, underneath. */
+    struct Window *framed;
+    /* The window `win` replaced, until the renderer has left it. */
+    struct Window *retired;
+
+    /* Icons dropped on the window (gpa_take_drop): NUL-separated paths. */
+    struct AppWindow *appwin;
+    /* The window is hidden and this icon on the desktop brings it back. */
+    struct AppIcon *appicon;
+    struct DiskObject *appicon_image;
+    UBYTE *drop;
+    ULONG drop_len;
+    int drop_x, drop_y;
+    int drop_told; /* the event is out, the paths are not taken yet */
 } GpaWindow;
+
+/* Workbench's messages for all windows; it raises the main task's wake
+ * signal, on which the run loop polls the windows. */
+static struct MsgPort gpa_app_port;
+static int gpa_app_port_ready;
+
+void gpa_wake_main(void);
+static void gpa_restore(GpaWindow *w, int show);
 
 /* Event kinds, mirrored by GpaEvent in src/window.rs. */
 enum {
     GPA_EVENT_CLOSE = 1,
+    GPA_EVENT_DROP = 12,
     GPA_EVENT_NEWSIZE = 2,
     GPA_EVENT_REFRESH = 3,
     GPA_EVENT_MOUSEMOVE = 4,
@@ -114,6 +146,9 @@ static int gpa_init(void)
     }
     if (!GadToolsBase) {
         GadToolsBase = OpenLibrary("gadtools.library", 0);
+    }
+    if (!WorkbenchBase) {
+        WorkbenchBase = OpenLibrary("workbench.library", 0);
     }
     /* KeymapBase/GadToolsBase deliberately not required (see their
      * comments). */
@@ -217,6 +252,15 @@ void gpa_init_main(void)
     gpa_main_task = FindTask(NULL);
     if (gpa_wake_sigbit < 0)
         gpa_wake_sigbit = AllocSignal(-1);
+    if (!gpa_app_port_ready && gpa_wake_sigbit >= 0) {
+        memset(&gpa_app_port, 0, sizeof(gpa_app_port));
+        gpa_app_port.mp_Node.ln_Type = NT_MSGPORT;
+        gpa_app_port.mp_Flags = PA_SIGNAL;
+        gpa_app_port.mp_SigBit = gpa_wake_sigbit;
+        gpa_app_port.mp_SigTask = gpa_main_task;
+        NEWLIST(&gpa_app_port.mp_MsgList);
+        gpa_app_port_ready = 1;
+    }
 
     /* Open the timer ONCE. posixc's usleep()/nanosleep() does a full
      * CreateMsgPort + CreateIORequest + OpenDevice + CloseDevice + delete
@@ -259,6 +303,16 @@ void gpa_shutdown_main(void)
 {
     LONG sigbit = gpa_wake_sigbit;
 
+    /* No window is open any more, so Workbench does not know the port; what
+     * came last goes back unread. */
+    if (gpa_app_port_ready) {
+        struct Message *m;
+
+        gpa_app_port.mp_Flags = PA_IGNORE;
+        while ((m = GetMsg(&gpa_app_port)))
+            ReplyMsg(m);
+        gpa_app_port_ready = 0;
+    }
     __atomic_store_n(&gpa_wake_sigbit, -1, __ATOMIC_SEQ_CST);
     while (__atomic_load_n(&gpa_wake_users, __ATOMIC_SEQ_CST) != 0) {
         if (!gpa_timer_req) {
@@ -368,6 +422,15 @@ int gpa_screen_scale(void)
 #define GPA_MIN_WIDTH 320
 #define GPA_MIN_HEIGHT 200
 
+#ifdef WA_ScaleAware
+#define GPA_IDCMP_SCALE IDCMP_CHANGESCALE
+#else
+#define GPA_IDCMP_SCALE 0
+#endif
+#define GPA_IDCMP (IDCMP_CLOSEWINDOW | IDCMP_NEWSIZE | IDCMP_REFRESHWINDOW | IDCMP_CHANGEWINDOW \
+    | IDCMP_MOUSEBUTTONS | IDCMP_MOUSEMOVE | IDCMP_RAWKEY | IDCMP_MENUPICK \
+    | IDCMP_ACTIVEWINDOW | IDCMP_INACTIVEWINDOW | GPA_IDCMP_SCALE)
+
 /* The window is scale-aware where the system scales screens: its pixels are
  * the screen's, GPUI draws at the screen's scale, and all sizes here are in
  * pixels. Intuition gives every other window a private bitmap and copies each
@@ -385,6 +448,16 @@ void *gpa_open_window(int x, int y, int inner_w, int inner_h,
     w->title = gpa_strdup(title);
     int scale = gpa_screen_scale();
 
+    /* The zoom gadget switches to the whole screen below its title bar. */
+    struct IBox zoom = { 0, 0, 0x7FFF, 0x7FFF };
+    struct Screen *screen = LockPubScreen(NULL);
+    if (screen) {
+        zoom.Top = screen->BarHeight + 1;
+        zoom.Width = screen->Width;
+        zoom.Height = screen->Height - zoom.Top;
+        UnlockPubScreen(NULL, screen);
+    }
+
     w->win = OpenWindowTags(NULL,
         WA_Left, x,
         WA_Top, y,
@@ -399,13 +472,8 @@ void *gpa_open_window(int x, int y, int inner_w, int inner_h,
         WA_MinHeight, GPA_MIN_HEIGHT * scale / 100,
         WA_MaxWidth, 0xFFFF,
         WA_MaxHeight, 0xFFFF,
-        WA_IDCMP, IDCMP_CLOSEWINDOW | IDCMP_NEWSIZE | IDCMP_REFRESHWINDOW | IDCMP_CHANGEWINDOW
-            | IDCMP_MOUSEBUTTONS | IDCMP_MOUSEMOVE | IDCMP_RAWKEY
-            | IDCMP_MENUPICK | IDCMP_ACTIVEWINDOW | IDCMP_INACTIVEWINDOW
-#ifdef WA_ScaleAware
-            | IDCMP_CHANGESCALE
-#endif
-            ,
+        WA_IDCMP, GPA_IDCMP,
+        WA_Zoom, (IPTR)&zoom,
         WA_ReportMouse, TRUE,
         /* A size saved on a larger screen, or at a smaller scale, still opens. */
         WA_AutoAdjust, TRUE,
@@ -419,6 +487,8 @@ void *gpa_open_window(int x, int y, int inner_w, int inner_h,
         FreeVec(w);
         return NULL;
     }
+    if (WorkbenchBase && gpa_app_port_ready)
+        w->appwin = AddAppWindowA(0, (IPTR)w, w->win, &gpa_app_port, NULL);
     return w;
 }
 
@@ -456,11 +526,208 @@ void gpa_close_window(void *handle)
     GpaWindow *w = handle;
     if (!w)
         return;
+    gpa_restore(w, 0);
+    if (w->appwin) {
+        struct Node *node, *next;
+
+        RemoveAppWindow(w->appwin);
+        /* Messages of this window that nobody read. Its own task closes it,
+         * so none is being read now. */
+        Forbid();
+        ForeachNodeSafe(&gpa_app_port.mp_MsgList, node, next) {
+            if (((struct AppMessage *)node)->am_UserData == (IPTR)w) {
+                Remove(node);
+                ReplyMsg((struct Message *)node);
+            }
+        }
+        Permit();
+    }
     gpa_free_menus(w);
     if (w->win)
         CloseWindow(w->win);
+    if (w->framed)
+        CloseWindow(w->framed);
+    if (w->retired)
+        CloseWindow(w->retired);
+    FreeVec(w->drop);
     FreeVec(w->title);
     FreeVec(w);
+}
+
+/* Full screen: a borderless window of the size of the screen takes the place
+ * of the framed one, which has borders and a title bar for life. Returns 0
+ * when the window is in the asked state and `win` is a new one: the caller
+ * moves its surface there, then calls gpa_leave_retired. */
+int gpa_set_fullscreen(void *handle, int on)
+{
+    GpaWindow *w = handle;
+    struct Window *old, *full;
+
+    if (!w || !w->win || !w->framed == !on)
+        return -1;
+    old = w->win;
+    if (on) {
+        struct Screen *screen = old->WScreen;
+
+        full = OpenWindowTags(NULL,
+            WA_Left, 0,
+            WA_Top, 0,
+            WA_Width, screen->Width,
+            WA_Height, screen->Height,
+            WA_PubScreen, (IPTR)screen,
+            WA_Flags, WFLG_BORDERLESS | WFLG_ACTIVATE | WFLG_SMART_REFRESH,
+            WA_IDCMP, GPA_IDCMP,
+            WA_ReportMouse, TRUE,
+#ifdef WA_ScaleAware
+            WA_ScaleAware, TRUE,
+#endif
+            TAG_DONE);
+        if (!full)
+            return -1;
+        w->framed = old;
+        w->win = full;
+    } else {
+        w->win = w->framed;
+        w->framed = NULL;
+        w->retired = old;
+        ActivateWindow(w->win);
+    }
+    if (w->menustrip) {
+        ClearMenuStrip(old);
+        SetMenuStrip(w->win, w->menustrip);
+    }
+    return 0;
+}
+
+/* Nothing draws into the replaced window any more. */
+void gpa_leave_retired(void *handle)
+{
+    GpaWindow *w = handle;
+
+    if (w && w->retired) {
+        CloseWindow(w->retired);
+        w->retired = NULL;
+    }
+}
+
+int gpa_is_zoomed(void *handle)
+{
+    GpaWindow *w = handle;
+    return w && w->win && (w->win->Flags & WFLG_ZOOMED) != 0;
+}
+
+/* The zoom gadget's action; Intuition answers with IDCMP_NEWSIZE. */
+void gpa_zoom(void *handle)
+{
+    GpaWindow *w = handle;
+    if (w && w->win && !w->framed)
+        ZipWindow(w->win);
+}
+
+static void gpa_restore(GpaWindow *w, int show)
+{
+    struct Library *IconBase;
+
+    if (!w->appicon)
+        return;
+    RemoveAppIcon(w->appicon);
+    w->appicon = NULL;
+    if ((IconBase = OpenLibrary("icon.library", 0))) {
+        FreeDiskObject(w->appicon_image);
+        CloseLibrary(IconBase);
+    }
+    w->appicon_image = NULL;
+    if (show) {
+        ShowWindow(w->win, NULL);
+        ActivateWindow(w->win);
+    }
+}
+
+/* Puts the window away as an icon on the desktop, with the image of the
+ * program's own icon; a double click on it brings the window back. Without a
+ * desktop to show the icon the window stays. */
+void gpa_minimize(void *handle, const char *program, const char *name)
+{
+    GpaWindow *w = handle;
+    struct Library *IconBase;
+
+    if (!w || !w->win || w->appicon || !WorkbenchBase || !gpa_app_port_ready)
+        return;
+    if (!(IconBase = OpenLibrary("icon.library", 0)))
+        return;
+    w->appicon_image = GetDiskObjectNew((STRPTR)program);
+    if (w->appicon_image) {
+        w->appicon_image->do_CurrentX = NO_ICON_POSITION;
+        w->appicon_image->do_CurrentY = NO_ICON_POSITION;
+        w->appicon = AddAppIconA(0, (IPTR)w, (STRPTR)name, &gpa_app_port, BNULL,
+                                 w->appicon_image, NULL);
+        if (w->appicon) {
+            HideWindow(w->win);
+        } else {
+            FreeDiskObject(w->appicon_image);
+            w->appicon_image = NULL;
+        }
+    }
+    CloseLibrary(IconBase);
+}
+
+/* The paths of the icons in a message of Workbench's, for its window. */
+static void gpa_app_message(struct AppMessage *am)
+{
+    GpaWindow *w = (GpaWindow *)am->am_UserData;
+    ULONG used = 0, cap = 0;
+    UBYTE *buf = NULL;
+    char path[1024];
+    LONG i;
+
+    for (i = 0; i < am->am_NumArgs; i++) {
+        struct WBArg *arg = &am->am_ArgList[i];
+        ULONG len;
+
+        if (!arg->wa_Lock || !NameFromLock(arg->wa_Lock, (STRPTR)path, sizeof(path)))
+            continue;
+        if (arg->wa_Name && arg->wa_Name[0]
+            && !AddPart((STRPTR)path, (CONST_STRPTR)arg->wa_Name, sizeof(path)))
+            continue;
+        len = strlen(path) + 1;
+        if (used + len > cap) {
+            ULONG ncap = (used + len) * 2;
+            UBYTE *nbuf = AllocVec(ncap, MEMF_ANY);
+
+            if (!nbuf)
+                break;
+            if (used)
+                CopyMem(buf, nbuf, used);
+            FreeVec(buf);
+            buf = nbuf;
+            cap = ncap;
+        }
+        memcpy(buf + used, path, len);
+        used += len;
+    }
+    if (!used)
+        return;
+    FreeVec(w->drop);
+    w->drop = buf;
+    w->drop_len = used;
+    w->drop_x = am->am_MouseX;
+    w->drop_y = am->am_MouseY;
+    w->drop_told = 0;
+}
+
+/* Hands out the paths of the last GPA_EVENT_DROP, NUL-separated, as an
+ * AllocVec'd buffer (free with gpa_free). Returns 0 on success. */
+int gpa_take_drop(void *handle, void **out, int *out_len)
+{
+    GpaWindow *w = handle;
+
+    if (!w || !w->drop)
+        return -1;
+    *out = w->drop;
+    *out_len = (int)w->drop_len;
+    w->drop = NULL;
+    w->drop_len = 0;
+    return 0;
 }
 
 /* Blit the (x, y, width, height) subrect of a tightly rowed RGBA8888
@@ -495,6 +762,38 @@ int gpa_poll_event(void *handle, GpaEvent *out)
         out->code = w->picks[w->pick_head];
         w->pick_head = (w->pick_head + 1) % GPA_PICK_QUEUE;
         return 1;
+    }
+
+    if (gpa_app_port_ready) {
+        struct AppMessage *am;
+
+        while ((am = (struct AppMessage *)GetMsg(&gpa_app_port))) {
+            if (am->am_UserData) {
+                /* Icons can be dropped on the window's icon, too. */
+                gpa_app_message(am);
+                if (am->am_Type == AMTYPE_APPICON) {
+                    GpaWindow *target = (GpaWindow *)am->am_UserData;
+
+                    ReplyMsg((struct Message *)am);
+                    gpa_restore(target, 1);
+                    if (target != w)
+                        gpa_wake_main();
+                    continue;
+                }
+                /* The loop may have polled that window already. */
+                if ((GpaWindow *)am->am_UserData != w)
+                    gpa_wake_main();
+            }
+            ReplyMsg((struct Message *)am);
+        }
+        if (w->drop && !w->drop_told) {
+            memset(out, 0, sizeof(*out));
+            out->kind = GPA_EVENT_DROP;
+            out->x = w->drop_x - w->win->BorderLeft;
+            out->y = w->drop_y - w->win->BorderTop;
+            w->drop_told = 1;
+            return 1;
+        }
     }
 
     struct IntuiMessage *im;
@@ -1751,4 +2050,49 @@ int gpa_open_url(const char *url)
     taken = URL_OpenA((STRPTR)url, NULL);
     CloseLibrary(OpenURLBase);
     return taken != 0;
+}
+
+/* A drawer, a program or a file as if its icon was double-clicked. May start
+ * a program: not for the main task. */
+int gpa_open_object(const char *path)
+{
+    struct Library *WorkbenchBase = OpenLibrary("workbench.library", 0);
+    int opened;
+
+    if (!WorkbenchBase)
+        return 0;
+    opened = OpenWorkbenchObjectA((STRPTR)path, NULL) != 0;
+    CloseLibrary(WorkbenchBase);
+    return opened;
+}
+
+/* Starts a command line in the background, with no console. */
+int gpa_launch(const char *command, unsigned long stack)
+{
+    BPTR in = Open("NIL:", MODE_OLDFILE), out = Open("NIL:", MODE_NEWFILE);
+
+    if (in && out && SystemTags(command, SYS_Asynch, TRUE, SYS_Input, (IPTR)in,
+            SYS_Output, (IPTR)out, NP_StackSize, (IPTR)stack, TAG_DONE) != -1)
+        return 1;
+    if (in)
+        Close(in);
+    if (out)
+        Close(out);
+    return 0;
+}
+
+/* Waits, at most `ticks` fiftieths of a second, until the task with this
+ * Exec ID (gpa_task_id) is gone. */
+void gpa_wait_task_end(unsigned id, int ticks)
+{
+    for (; ticks > 0; ticks -= 5) {
+        struct Task *task;
+
+        Forbid();
+        task = FindTaskByPID(id);
+        Permit();
+        if (!task)
+            return;
+        Delay(5);
+    }
 }

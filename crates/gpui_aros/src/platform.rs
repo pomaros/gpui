@@ -66,12 +66,27 @@ pub struct ArosPlatform {
     quit_requested: Cell<bool>,
     cursor_visible: Cell<bool>,
     requesters: RefCell<RequestThreads>,
+    /// The last item this program put on the clipboard, with the text the
+    /// clipboard.device carries for it. That text is Latin-1 only; as long as
+    /// it is there unchanged, a paste gets the item itself.
+    copied: RefCell<Option<(Vec<u8>, ClipboardItem)>>,
+    /// The command that starts the program again once it has ended.
+    restart: RefCell<Option<CString>>,
     #[allow(dead_code)]
     headless: bool,
 }
 
 impl ArosPlatform {
     pub fn new(headless: bool) -> Self {
+        // Started by `restart`: the program before this one still has its
+        // files and its instance port until its task is gone.
+        if let Some(id) = std::env::var(RESTARTED).ok().and_then(|id| id.parse().ok()) {
+            // SAFETY: called first thing on the main task, before any thread.
+            unsafe {
+                std::env::remove_var(RESTARTED);
+                crate::glue::gpa_wait_task_end(id, 50 * 20);
+            }
+        }
         // Record the main task + allocate the run-loop wake signal before
         // any dispatcher thread exists that could try to Signal() it.
         // SAFETY: FFI; platform creation happens on the main thread.
@@ -105,6 +120,8 @@ impl ArosPlatform {
             quit_requested: Cell::new(false),
             cursor_visible: Cell::new(true),
             requesters: RefCell::new(RequestThreads::default()),
+            copied: RefCell::new(None),
+            restart: RefCell::new(None),
             headless,
         }
     }
@@ -329,6 +346,17 @@ impl Platform for ArosPlatform {
         // The run loop is over: its wake signal and timer go back to Exec.
         // SAFETY: FFI; main thread, after the last wait of the run loop.
         unsafe { crate::glue::gpa_shutdown_main() };
+        if let Some(command) = self.restart.borrow_mut().take() {
+            // The new program inherits the variable and waits for this task.
+            // SAFETY: the dispatcher's threads have ended; FFI.
+            let started = unsafe {
+                std::env::set_var(RESTARTED, crate::glue::gpa_task_id().to_string());
+                crate::glue::gpa_launch(command.as_ptr(), RESTART_STACK)
+            };
+            if started == 0 {
+                log::error!("restart: the Shell did not take the command");
+            }
+        }
     }
 
     fn quit(&self) {
@@ -338,7 +366,29 @@ impl Platform for ArosPlatform {
         self.quit_requested.set(true);
     }
 
-    fn restart(&self, _binary_path: Option<PathBuf>, _arguments: Vec<OsString>) {}
+    fn restart(&self, binary_path: Option<PathBuf>, arguments: Vec<OsString>) {
+        let program = match binary_path.map_or_else(|| self.app_path(), Ok) {
+            Ok(program) => program,
+            Err(error) => {
+                log::error!("restart: the program's path is unknown: {error:#}");
+                return;
+            }
+        };
+        let mut line = Vec::new();
+        for word in std::iter::once(program.into_os_string()).chain(arguments) {
+            if !line.is_empty() {
+                line.push(b' ');
+            }
+            push_shell_word(&mut line, word.as_encoded_bytes());
+        }
+        match CString::new(line) {
+            Ok(command) => {
+                *self.restart.borrow_mut() = Some(command);
+                self.quit();
+            }
+            Err(_) => log::error!("restart: an argument holds a NUL byte"),
+        }
+    }
 
     fn activate(&self, _ignoring_other_apps: bool) {}
 
@@ -453,9 +503,21 @@ impl Platform for ArosPlatform {
         false
     }
 
-    fn reveal_path(&self, _path: &Path) {}
+    /// The desktop has no way to select an icon, so it opens the drawer.
+    fn reveal_path(&self, path: &Path) {
+        let path = path.to_path_buf();
+        open_object(move || {
+            if path.is_dir() {
+                return path;
+            }
+            path.parent().map(Path::to_path_buf).unwrap_or(path)
+        });
+    }
 
-    fn open_with_system(&self, _path: &Path) {}
+    fn open_with_system(&self, path: &Path) {
+        let path = path.to_path_buf();
+        open_object(move || path);
+    }
 
     fn on_quit(&self, callback: Box<dyn FnMut() -> bool>) {
         self.callbacks.borrow_mut().quit = Some(callback);
@@ -581,8 +643,17 @@ impl Platform for ArosPlatform {
             let bytes = std::slice::from_raw_parts(buf as *const u8, len.max(0) as usize);
             // FTXT is system-charset text — ISO-8859-1 on stock AROS, which
             // maps 1:1 onto the first 256 Unicode scalars.
+            let own = self
+                .copied
+                .borrow()
+                .as_ref()
+                .filter(|(published, _)| published == bytes)
+                .map(|(_, item)| item.clone());
             let text: String = bytes.iter().map(|&b| b as char).collect();
             crate::glue::gpa_free(buf);
+            if own.is_some() {
+                return own;
+            }
             Some(ClipboardItem::new_string(text))
         }
     }
@@ -605,8 +676,10 @@ impl Platform for ArosPlatform {
             ) != 0
             {
                 log::warn!("gpui_aros: clipboard write failed");
+                return;
             }
         }
+        *self.copied.borrow_mut() = Some((bytes, item));
     }
 
     // No keychain on AROS: a file of the user's, see credentials.rs.
@@ -649,6 +722,42 @@ impl PlatformKeyboardLayout for ArosKeyboardLayout {
 
     fn name(&self) -> &str {
         "US"
+    }
+}
+
+/// Set for the program that `restart` starts: the Exec ID of the old one.
+const RESTARTED: &str = "GPUI_AROS_RESTARTED";
+/// The Shell's stack for that program; its C start-up takes the one it needs.
+const RESTART_STACK: std::os::raw::c_ulong = 1024 * 1024;
+
+/// One word of an AmigaDOS command line: in quotes, `*` escapes `"` and `*`.
+fn push_shell_word(line: &mut Vec<u8>, word: &[u8]) {
+    line.push(b'"');
+    for &byte in word {
+        if byte == b'"' || byte == b'*' {
+            line.push(b'*');
+        }
+        line.push(byte);
+    }
+    line.push(b'"');
+}
+
+/// Hand a path to Workbench, as a double click on its icon does. On a thread:
+/// it reads the disk and may start a program.
+fn open_object(path: impl FnOnce() -> PathBuf + Send + 'static) {
+    let spawned = std::thread::Builder::new()
+        .name("gpui-aros-open".into())
+        .spawn(move || {
+            let path = path();
+            let opened = path_cstring(&path)
+                // SAFETY: FFI; a C string, any task.
+                .is_ok_and(|name| unsafe { crate::glue::gpa_open_object(name.as_ptr()) } != 0);
+            if !opened {
+                log::warn!("the desktop did not open {}", path.display());
+            }
+        });
+    if let Err(error) = spawned {
+        log::warn!("no thread to open a path: {error}");
     }
 }
 

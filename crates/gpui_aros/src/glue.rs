@@ -42,6 +42,8 @@ pub(crate) const GPA_EVENT_ACTIVATE: c_int = 9;
 pub(crate) const GPA_EVENT_MOVED: c_int = 10;
 /// code = the screen's new scale in percent.
 pub(crate) const GPA_EVENT_SCALE: c_int = 11;
+/// Icons were dropped on the window; their paths come from `gpa_take_drop`.
+pub(crate) const GPA_EVENT_DROP: c_int = 12;
 
 /// Mouse-button codes carried in `GpaEvent::code` for mousedown/up.
 pub(crate) const GPA_BUTTON_LEFT: c_int = 0;
@@ -85,6 +87,28 @@ unsafe extern "C" {
     /// Hands a NUL-terminated URL to openurl.library: 1 when it took it,
     /// 0 when the library is missing or refused it. Any task.
     pub(crate) fn gpa_open_url(url: *const std::os::raw::c_char) -> c_int;
+    /// Opens a drawer, program or file as a double click on its icon does.
+    /// 1 when Workbench took it. May wait for the disk: not the main task.
+    pub(crate) fn gpa_open_object(path: *const c_char) -> c_int;
+    /// Starts a command line in the background; 1 when it was started.
+    pub(crate) fn gpa_launch(command: *const c_char, stack: c_ulong) -> c_int;
+    /// Waits at most `ticks` fiftieths of a second for the end of the task
+    /// with this `gpa_task_id`.
+    pub(crate) fn gpa_wait_task_end(id: c_uint, ticks: c_int);
+
+    /// Puts a borderless window of the size of the screen in the place of the
+    /// framed one, or the framed one back. 0 when the native window changed:
+    /// move the surface to it, then call `gpa_leave_retired`.
+    pub(crate) fn gpa_set_fullscreen(handle: *mut c_void, on: c_int) -> c_int;
+    pub(crate) fn gpa_leave_retired(handle: *mut c_void);
+    pub(crate) fn gpa_zoom(handle: *mut c_void);
+    pub(crate) fn gpa_is_zoomed(handle: *mut c_void) -> c_int;
+    /// Hides the window behind an icon on the desktop.
+    pub(crate) fn gpa_minimize(handle: *mut c_void, program: *const c_char, name: *const c_char);
+    /// The NUL-separated paths of the last `GPA_EVENT_DROP`; 0 on success,
+    /// the buffer goes back with `gpa_free`.
+    pub(crate) fn gpa_take_drop(handle: *mut c_void, out: *mut *mut c_void, out_len: *mut c_int)
+    -> c_int;
 
     pub(crate) fn gpa_inner_size(handle: *mut c_void, out_w: *mut c_int, out_h: *mut c_int);
 
