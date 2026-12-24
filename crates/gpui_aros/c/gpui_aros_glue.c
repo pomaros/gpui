@@ -156,14 +156,31 @@ static int gpa_init(void)
     return (IntuitionBase && CyberGfxBase) ? 0 : -1;
 }
 
-/* Translate a rawkey IntuiMessage through the active keymap into `buf`
+/* The last two keys pressed, for dead keys: keymap.library composes "e" after
+ * the acute accent into the accented letter from the codes of the keys before
+ * it. Kept as input.device keeps them (down strokes, modifiers excluded).
+ * The same codes travel in the message behind IAddress, but not on every
+ * input path (see gpa_map_rawkey). Main thread only, like the event loop. */
+static struct {
+    UBYTE code[2];
+    UBYTE qualifier[2];
+} gpa_prev_keys;
+
+static void gpa_note_key_down(int code, int qualifier)
+{
+    if (code >= 0x60 && code <= 0x67) /* shift, caps lock, ctrl, alt, amiga */
+        return;
+    gpa_prev_keys.code[1] = gpa_prev_keys.code[0];
+    gpa_prev_keys.qualifier[1] = gpa_prev_keys.qualifier[0];
+    gpa_prev_keys.code[0] = (UBYTE)code;
+    gpa_prev_keys.qualifier[0] = (UBYTE)qualifier;
+}
+
+/* Translate a rawkey through the active keymap into `buf`
  * (NUL-terminated; empty on failure or when the code produces nothing, e.g.
  * a dead key waiting for its successor). `qualifier` lets the caller ask for
- * the typed characters (real qualifiers) or the unmodified key (0).
- * The IAddress dead-key context pointer is only valid before ReplyMsg — call
- * this while the message is still ours. */
-static void gpa_map_rawkey(struct IntuiMessage *im, int code, int qualifier,
-                           char *buf, int buf_len)
+ * the typed characters (real qualifiers) or the unmodified key (0). */
+static void gpa_map_rawkey(int code, int qualifier, char *buf, int buf_len)
 {
     buf[0] = 0;
     if (!KeymapBase)
@@ -175,13 +192,14 @@ static void gpa_map_rawkey(struct IntuiMessage *im, int code, int qualifier,
     ie.ie_Code = code;
     ie.ie_Qualifier = qualifier;
     /* Classic Amiga lore says IAddress points at a pointer to the previous
-     * key's codes (the dead-key context). On this AROS the injected-input
-     * path (cocoametal control FIFO -> keyboard HIDD) delivers RAWKEY
-     * messages whose IAddress is NOT a dereferenceable pointer — chasing it
-     * crashed in the field (fault addr 0x28). Dead-key composition is not
-     * worth a crash: translate without the context. */
-    ie.ie_EventAddress = NULL;
-    (void)im;
+     * keys' codes. An injected-input path (cocoametal control FIFO ->
+     * keyboard HIDD) delivers RAWKEY messages whose IAddress is NOT a
+     * dereferenceable pointer, and chasing it crashed in the field (fault
+     * addr 0x28): the codes come from our own record instead. */
+    ie.ie_Prev1DownCode = gpa_prev_keys.code[0];
+    ie.ie_Prev1DownQual = gpa_prev_keys.qualifier[0];
+    ie.ie_Prev2DownCode = gpa_prev_keys.code[1];
+    ie.ie_Prev2DownQual = gpa_prev_keys.qualifier[1];
 
     LONG n = MapRawKey(&ie, (STRPTR)buf, buf_len - 1, NULL);
     if (n > 0)
@@ -904,18 +922,18 @@ int gpa_poll_event(void *handle, GpaEvent *out)
         case IDCMP_RAWKEY: {
 
             kind = GPA_EVENT_RAWKEY;
-            /* Map while the message (and its IAddress dead-key context) is
-             * still valid — ReplyMsg comes right after this switch. Key-ups
-             * (IECODE_UP_PREFIX) map the corresponding down code so the
+            /* Key-ups (IECODE_UP_PREFIX) map the corresponding down code so the
              * release still carries a key name; typed characters are only
              * meaningful on the down stroke. */
             int down_code = im->Code & ~IECODE_UP_PREFIX;
             if (!(im->Code & IECODE_UP_PREFIX)) {
-                gpa_map_rawkey(im, down_code, im->Qualifier, out->chars,
+                gpa_map_rawkey(down_code, im->Qualifier, out->chars,
                                sizeof(out->chars));
             }
-            gpa_map_rawkey(im, down_code, 0, out->base_chars,
+            gpa_map_rawkey(down_code, 0, out->base_chars,
                            sizeof(out->base_chars));
+            if (!(im->Code & IECODE_UP_PREFIX))
+                gpa_note_key_down(down_code, im->Qualifier);
             break;
         }
         default:
