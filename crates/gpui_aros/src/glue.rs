@@ -74,6 +74,7 @@ unsafe extern "C" {
 
     pub(crate) fn gpa_poll_event(handle: *mut c_void, out: *mut GpaEvent) -> c_int;
     pub(crate) fn gpa_activate_window(handle: *mut c_void);
+    pub(crate) fn gpa_show_window(handle: *mut c_void);
 
     pub(crate) fn gpa_window_sigmask(handle: *mut c_void) -> c_uint;
 

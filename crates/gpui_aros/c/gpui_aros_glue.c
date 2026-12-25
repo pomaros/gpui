@@ -63,6 +63,7 @@ struct Library *WorkbenchBase;
 typedef struct GpaWindow {
     struct Window *win;
     char *title; /* AllocVec'd copy; WA_Title does not copy the string */
+    int shown; /* gpa_show_window has been called */
 
     /* Menu strip state (gpa_set_menus). GadTools does not copy label
      * strings, so `menu_strs` keeps the copies alive until FreeMenus. */
@@ -484,7 +485,10 @@ void *gpa_open_window(int x, int y, int inner_w, int inner_h,
         WA_InnerHeight, inner_h,
         WA_Title, (IPTR)(w->title ? w->title : ""),
         WA_Flags, WFLG_DRAGBAR | WFLG_DEPTHGADGET | WFLG_CLOSEGADGET
-            | WFLG_SIZEGADGET | WFLG_ACTIVATE | WFLG_SMART_REFRESH,
+            | WFLG_SIZEGADGET | WFLG_SMART_REFRESH,
+        /* Seen when its first frame is in it, not filled with the system's
+           background until then: gpa_show_window. */
+        WA_Hidden, TRUE,
         /* Without these, Intuition pins min and max to the opening size and the
            size gadget cannot move. Intuition clamps the maxima to the screen. */
         WA_MinWidth, GPA_MIN_WIDTH * scale / 100,
@@ -1317,8 +1321,20 @@ typedef struct GpaMenuSpec {
 void gpa_activate_window(void *handle)
 {
     GpaWindow *w = handle;
-    if (w && w->win)
+    if (w && w->win && w->shown)
         ActivateWindow(w->win);
+}
+
+/* The window has its first frame: put it on the screen, in front and active.
+ * Further calls do nothing. */
+void gpa_show_window(void *handle)
+{
+    GpaWindow *w = handle;
+    if (!w || !w->win || w->shown)
+        return;
+    w->shown = 1;
+    ShowWindow(w->win, WINDOW_FRONTMOST);
+    ActivateWindow(w->win);
 }
 
 int gpa_set_menus(void *handle, const GpaMenuSpec *specs, int count)
